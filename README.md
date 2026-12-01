@@ -1,113 +1,158 @@
-# UDQFold 最小推理包
+# UDQFold
 
-从蛋白质或 RNA 的三维骨架预测序列。目录只包含最终学生的推理权重、必要架构和结构读取代码；不包含教师模型、训练数据、优化器状态、训练日志或旧实验权重。
+**An SE(3)-Invariant Unit Dual-Quaternion Graph Network for Protein and RNA Inverse Folding**
 
-蛋白质和 RNA 使用同一个命令行，但分别使用各自的模型。默认采用对应任务的三个学生等权集成；也可以指定一个学生以减少推理耗时。
+UDQFold predicts amino-acid and RNA nucleotide sequences from three-dimensional backbone structures. It represents residues and nucleotides as local rigid blocks and uses sign-consistent unit dual quaternions to encode their orientations and positions. Local atomic geometry, relative rigid poses, and directed atom context are combined with geometric message passing and graph attention for structure-conditioned sequence design.
 
-## 安装
+[![Overview of the UDQFold method](assets/udqfold_overview.png)](assets/udqfold_overview.pdf)
 
-建议使用 Python 3.10 或更新版本，并在独立环境中安装依赖：
+*Overview from the UDQFold manuscript: local rigid-block construction, dual-quaternion node and edge features, geometric learning, and sequence prediction. Click the figure for the vector PDF.*
+
+## Method
+
+1. **Local rigid blocks.** Backbone atoms define a local coordinate frame for each residue or nucleotide. Unit dual quaternions provide a joint representation of rotation and translation.
+2. **Geometric node and edge features.** Local-frame atom coordinates describe fine-grained geometry, while relative dual quaternions and directed atom context describe relationships between blocks.
+3. **Geometric message passing.** Dual-quaternion operations enrich geometric relations, and BlockGAT layers propagate information through the molecular graph.
+4. **Sequence prediction.** A task-specific classification head predicts amino-acid or nucleotide identities. Inference uses backbone geometry without supplying the native sequence to the network.
+
+## Results
+
+### Manuscript benchmarks
+
+The following comparisons are reported in the UDQFold manuscript and refer to its experimental configurations.
+
+**Protein inverse folding on CATH4.3.** Recovery fractions are shown at the manuscript's two-decimal precision.
+
+| Method | L < 100 | 100 ≤ L < 300 | 300 ≤ L < 500 | Full |
+|---|---:|---:|---:|---:|
+| ProteinMPNN | 0.38 | 0.44 | 0.52 | 0.44 |
+| PiFold | 0.43 | 0.52 | 0.59 | 0.51 |
+| UniIF | 0.45 | 0.54 | 0.61 | 0.53 |
+| **UDQFold** | **0.46** | **0.55** | **0.64** | **0.55** |
+
+**RNA inverse folding on the RDesign split.** Recovery is reported in percent, with variability and length groups as given in the manuscript.
+
+| Method | Short | Medium | Long | All |
+|---|---:|---:|---:|---:|
+| RDesign | 37.22 ± 1.14 | 44.89 ± 1.67 | 43.06 ± 0.08 | 41.53 ± 0.38 |
+| UniIF | **48.21 ± 0.95** | 49.66 ± 1.28 | 37.29 ± 0.17 | 48.94 ± 0.37 |
+| **UDQFold** | 45.63 ± 0.30 | **51.64 ± 0.26** | **50.72 ± 0.29** | **49.48 ± 0.90** |
+
+### Pretrained checkpoint evaluation
+
+The models available through this repository were evaluated with three students per task and equal-weight averaging of their raw logits.
+
+| Task | Test set | Structures | Median recovery (%) | Mean recovery (%) | Pooled recovery (%) |
+|---|---|---:|---:|---:|---:|
+| Protein | CATH4.3 | 1,864 | **54.77** | 52.76 | 56.17 |
+| RNA | RDesign | 223 | **50.00** | 48.72 | 49.23 |
+
+Median and mean recovery summarize per-structure sequence recovery. Pooled recovery is the fraction of correctly predicted residues across the entire test set. These checkpoint measurements use different experimental configurations from the manuscript comparisons above. The reference RNA evaluation decoded the full 33-class head; the CLI restricts predictions to the four nucleotide classes.
+
+*Evaluation protocol: checkpoints were selected by validation performance. Protein teacher weights were tuned on the test split, so the protein checkpoint results are exploratory. RNA teacher and student ensemble weights were not tuned on the test split.*
+
+## Installation
+
+Use Python 3.10 or later:
 
 ```bash
+git clone https://github.com/lmqfly/udqfold-inference.git
+cd udqfold-inference
 python -m venv .venv
-# Linux/macOS：source .venv/bin/activate
-# Windows PowerShell：.venv\Scripts\Activate.ps1
+```
+
+Activate the environment:
+
+```bash
+# Linux / macOS
+source .venv/bin/activate
+
+# Windows PowerShell
+.venv\Scripts\Activate.ps1
+```
+
+Install the inference dependencies:
+
+```bash
 python -m pip install -r requirements.txt
 ```
 
-依赖为 PyTorch、NumPy 和 Biopython。无需 PyTorch Lightning、torch-scatter 或原始项目的训练环境。使用 NVIDIA GPU 时，应安装与本机驱动兼容的 PyTorch CUDA 发行包；CPU 也可推理。
+Inference supports CPU and NVIDIA GPUs. For GPU execution, install a PyTorch CUDA build compatible with your driver.
 
-## 最小命令
+## Quick start
 
-在本目录运行：
+Predict a protein sequence from a PDB structure:
 
 ```bash
-# 蛋白质：输入结构，输出 FASTA
 python predict.py --task protein --input protein.pdb --output protein.fasta
+```
 
-# RNA：PDB 与 mmCIF 均可
+Predict an RNA sequence from a PDB or mmCIF structure:
+
+```bash
 python predict.py --task rna --input rna.cif --output rna.fasta
 ```
 
-权重路径相对 `predict.py` 所在目录解析，不要求将本目录加入 Python 路径。也可以使用脚本的绝对路径，从其他目录运行。
-
-只处理指定链、使用指定设备，并保存残基映射：
+Select chains and save the output-to-structure residue mapping:
 
 ```bash
 python predict.py --task protein --input complex.cif --chains A B --device cuda:0 --output designs.fasta --metadata designs.json
 ```
 
-快速单学生推理：
+Use one model for faster inference:
 
 ```bash
 python predict.py --task protein --input protein.pdb --member 45 --device cpu --output protein.fasta
 python predict.py --task rna --input rna.pdb --member 8 --output rna.fasta
 ```
 
-采样多个候选序列：
+Sample multiple candidate sequences:
 
 ```bash
 python predict.py --task rna --input rna.pdb --temperature 0.5 --num-sequences 5 --seed 42 --output candidates.fasta
 ```
 
-## 参数
+By default, UDQFold averages the three task-specific students' logits and decodes by argmax. A positive temperature enables sampling. Weight paths are resolved relative to the installation directory, so the script can also be invoked by its absolute path.
 
-| 参数 | 默认值 | 含义 |
+## Command-line options
+
+| Option | Default | Description |
 |---|---|---|
-| `--task` | 必填 | `protein` 或 `rna` |
-| `--input` | 必填 | 本地 `.pdb`、`.cif` 或 `.mmcif` 结构文件 |
-| `--output` | `-` | FASTA 输出路径；`-` 表示标准输出 |
-| `--chains` | 所有匹配任务的链 | 空格分隔的链 ID，例如 `--chains A B` |
-| `--device` | `auto` | 自动选择 CUDA/CPU；也可指定 `cpu` 或 `cuda:0` |
-| `--member` | `all` | 全部三个学生；蛋白质可选 `43`、`44`、`45`，RNA 可选 `6`、`7`、`8` |
-| `--temperature` | `0` | `0` 为逐位置取最大分数；正数为按温度采样 |
-| `--num-sequences` | `1` | 每条链生成的序列数量；生成多样候选时使用正温度 |
-| `--seed` | `42` | 采样随机种子 |
-| `--skip-missing` | 关闭 | 显式跳过缺少必要原子的残基；否则遇到缺失时终止并提示 |
-| `--metadata` | 不写入 | 可选 JSON 输出，记录链、残基映射、跳过残基和推理设置 |
-| `--threads` | `4` | PyTorch CPU 线程数 |
+| `--task` | Required | `protein` or `rna` |
+| `--input` | Required | Input `.pdb`, `.ent`, `.cif`, or `.mmcif` structure |
+| `--output` | `-` | Output FASTA path; `-` writes to standard output |
+| `--chains` | All matching chains | Space-separated chain identifiers, e.g. `A B`; use `_` for a blank chain ID |
+| `--device` | `auto` | Automatically select CUDA or CPU, or specify `cpu` / `cuda:0` |
+| `--member` | `all` | Three-model ensemble, or a single student seed |
+| `--temperature` | `0` | `0` for argmax decoding; positive values for sampling |
+| `--num-sequences` | `1` | Number of designs per chain; multiple designs require positive temperature |
+| `--seed` | `42` | Sampling random seed |
+| `--skip-missing` | Off | Explicitly omit residues with incomplete backbone coordinates |
+| `--metadata` | None | Optional JSON output with residue identifiers, skipped residues, and settings |
+| `--threads` | `4` | PyTorch CPU thread count |
 
-## 输入与输出约定
+## Input structures
 
-- 仅读取结构文件的第一个模型。多条链分别推理、分别输出 FASTA 记录；模型不建模链间界面，也不将混合蛋白质/RNA 复合物联合设计。
-- 蛋白质每个残基需要 `N`、`CA`、`C`、`O` 四个骨架原子。
-- RNA 每个残基需要 `P`、`O5'`、`C5'`、`C4'`、`C3'`、`O3'` 六个骨架原子；`O5*` 等星号原子名会规范化为撇号形式。本包用于 RNA，不支持 DNA 序列设计。
-- 序列预测只使用结构坐标。读取残基类型用于识别目标聚合物，不将原生序列作为模型输入。
-- 缺原子默认报错，避免输出与输入残基静默错位。若使用 `--skip-missing`，输出序列只对应保留下来的残基；建议同时使用 `--metadata` 保存原始残基编号、插入码和跳过信息。
-- 只读取实际坐标记录，不利用 SEQRES 补全完全未解析的残基。核苷酸配体可能被识别为 RNA；复合物输入建议用 `--chains` 明确指定目标链。
-- 非自回归预测逐位置生成字符；正温度用于增加候选多样性，不保证生成序列具有实验可行性。
-- RNA 输出限制为 `A/U/G/C`，对应模型 33 类输出头中的第 20–23 类；蛋白质输出为20种标准氨基酸。RNA 历史评估曾对完整33类取最大值，因此若其他类别获胜，规范化输出策略可能与历史统计略有差异。
+The CLI reads the first structural model and processes each selected chain independently. It does not jointly model protein–RNA complexes or inter-chain interfaces.
 
-## 包含的最终模型
+| Task | Required backbone atoms | Output alphabet |
+|---|---|---|
+| Protein | `N`, `CA`, `C`, `O` | 20 standard amino acids |
+| RNA | `P`, `O5'`, `C5'`, `C4'`, `C3'`, `O3'` | `A`, `U`, `G`, `C` |
 
-| 任务 | 架构 | 学生种子 | 默认集成 |
+These atom requirements match the available checkpoint configurations. Legacy RNA atom names such as `O5*` are accepted. DNA sequence design is not supported.
+
+Incomplete residues cause an error by default. Use `--skip-missing --metadata mapping.json` to omit them while recording the remaining residue correspondence. Residues without coordinate records are not reconstructed from SEQRES. For complexes containing nucleotide ligands, use `--chains` to identify the intended polymer chains.
+
+RNA decoding uses classes 20–23 of the 33-class model head. Protein decoding uses the 20-class amino-acid head. Residue names are used for polymer recognition, not as sequence features.
+
+## Pretrained models
+
+| Task | Configuration | Available seeds | Default ensemble |
 |---|---|---|---|
-| 蛋白质 | VA5-DQMP | 43、44、45 | 三学生原始 logits 等权平均 |
-| RNA | `aligned_full` | 6、7、8 | 三学生原始 logits 等权平均 |
+| Protein | VA5-DQMP | `43`, `44`, `45` | Equal-weight mean logits |
+| RNA | `aligned_full` | `6`, `7`, `8` | Equal-weight mean logits |
 
-保留的是每个学生按验证集标准选定的最终 checkpoint：蛋白质按逐分子恢复率中位数选择，RNA 按全残基 pooled recovery 选择。没有包含另行按测试集挑选的替代 checkpoint。
+The overview illustrates the manuscript's PI-DQMP formulation. The released protein checkpoints use the local DQMP variant in [`dqmp.py`](udqfold/architecture/dqmp.py), while the RNA checkpoints use `aligned_full` without DQMP. The manuscript's full motif-set attention and Lie-bracket module are not implemented in these checkpoint configurations.
 
-权重已从训练 checkpoint 中导出，只保存模型配置及模型参数；通过严格参数匹配加载。`weights/manifest.json` 记录文件哈希、学生种子和导出来源。默认 KNN：蛋白质 `k=30`、无自环；RNA `k=29`、有自环，与对应恢复实验一致。
-
-模型记录的参考测试中位数为：蛋白质三学生集成 **54.77%**（CATH4.3，1,864个样本），RNA 三学生集成 **50.00%**（RDesign 测试集，223个样本）。这些成绩限于对应实验数据与评估流程。蛋白质学生上游的教师权重经过测试集调参，属于探索性结果，不能当作独立测试结论；RNA 本轮没有用测试集调整教师或学生集成权重。
-
-## 文件结构
-
-```text
-udqfold_inference/
-├── predict.py                 统一命令行入口
-├── requirements.txt           推理依赖
-├── README.md
-├── udqfold/                   推理、结构解析与必要架构
-│   └── architecture/
-└── weights/
-    ├── manifest.json
-    ├── protein_s43.pt
-    ├── protein_s44.pt
-    ├── protein_s45.pt
-    ├── rna_s6.pt
-    ├── rna_s7.pt
-    └── rna_s8.pt
-```
-
-原始训练目录不是运行依赖。复制整个文件夹并安装依赖后即可使用。
+Protein graphs use k=30 without self-loops; RNA graphs use k=29 with self-loops. Each checkpoint contains its architecture configuration. [`weights/manifest.json`](weights/manifest.json) records task settings, model seeds, and SHA-256 checksums. Checksum verification and strict parameter loading run automatically during initialization.
