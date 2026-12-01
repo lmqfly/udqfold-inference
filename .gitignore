@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.fasta
+*.fa
+*.pdb
+*.cif
+*.mmcif
+.DS_Store
