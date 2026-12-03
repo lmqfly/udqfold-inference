@@ -2,7 +2,7 @@
 
 Structure-conditioned sequence prediction for protein and RNA backbones.
 
-> Parameter refresh is in progress. This branch contains the revised architecture and property tests. The default branch retains the preceding inference release until compatible model files are available.
+> Code/data preparation only. Parameter refresh is paused. Use the default branch for the preceding compatible inference release.
 
 [![UDQFold overview](assets/udqfold_overview.png)](assets/udqfold_overview.pdf)
 
