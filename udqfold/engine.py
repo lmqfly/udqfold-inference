@@ -1,4 +1,4 @@
-"""Inference-only student loading and sequence decoding."""
+"""Model loading and structure-conditioned sequence prediction."""
 
 import hashlib
 import json
@@ -39,7 +39,7 @@ class Predictor:
             if digest != entry["sha256"]:
                 raise ValueError(f"Weight checksum failed: {path.name}")
             payload = torch.load(path, map_location="cpu", weights_only=True)
-            if payload["task"] != task or payload["format_version"] != 1:
+            if payload["task"] != task or payload["format_version"] != 2:
                 raise ValueError(f"Invalid weight format: {path.name}")
             model = DQUniIF(DQUniIFConfig(**payload["config"]))
             model.load_state_dict(payload["state_dict"], strict=True)
@@ -61,7 +61,7 @@ class Predictor:
     @torch.inference_mode()
     def logits(self, graph):
         frame = build_protein_frames if self.task == "protein" else build_rna_frames
-        _, _, qhat = frame(graph["coords"].unsqueeze(0))
+        _, _, qhat = frame(graph["coords"].double().unsqueeze(0))
         total = None
         for model in self.models:
             value = model(
@@ -105,6 +105,5 @@ class Predictor:
             "ensemble": "mean_raw_logits", "temperature": temperature,
             "num_sequences": num_sequences, "seed": seed,
             "chains_independent": True, "chains": chain_metadata,
-            "teacher_weights_test_tuned": self.spec["teacher_weights_test_tuned"],
         }
         return "".join(records), metadata

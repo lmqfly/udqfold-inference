@@ -1,1 +1,1 @@
-"""Preserved DQ-UniIF architecture used by the final students."""
+"""Geometric architecture for structure-conditioned sequence prediction."""

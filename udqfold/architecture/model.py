@@ -71,15 +71,15 @@ class DQUniIFConfig:
     use_seq_feat: bool = True
     use_edge_type: bool = False
     use_seq_attn_bias: bool = False
-    use_dqmp: bool = False
-    dqmp_top_k: int = 4
+    use_dqmp: bool = True
+    dqmp_top_k: int = 6
     dqmp_dropout: float = 0.0
     dqmp_feature_mode: str = "raw"
     use_head_adapter: bool = False
     head_adapter_hidden: int = 0
     head_adapter_dropout: float = 0.0
     # misc
-    use_exact_log: bool = False
+    use_exact_log: bool = True
     mask_rate: float = 0.0
 
 
@@ -90,6 +90,7 @@ class DQUniIF(nn.Module):
     def __init__(self, cfg: DQUniIFConfig):
         super().__init__()
         self.cfg = cfg
+        if cfg.use_virtual_block_geom: raise ValueError("Virtual nodes must be feature-only in v2")
         if cfg.edge_mode != "dq":
             raise ValueError("hybrid mode has been removed; use the pure DQ presets")
 
@@ -241,9 +242,8 @@ class DQUniIF(nn.Module):
             virt_index_offsets = []
             for g in range(n_mol):
                 mol_mask = (batch == g)
-                atoms_flat = atoms_xyz[mol_mask].reshape(-1, 3)
-                atoms_flat = atoms_flat[torch.isfinite(atoms_flat).all(dim=-1)]
-                q_v, f_v = self.virt.build(atoms_flat, device=h.device)
+                f_v=self.virt.index_emb(torch.arange(cfg.n_virtual,device=h.device))
+                q_v=qhat.new_zeros(cfg.n_virtual,8);q_v[:,0]=1
                 qhat_virt_chunks.append(q_v)
                 h_virt_chunks.append(f_v)
                 batch_virt_chunks.append(torch.full((cfg.n_virtual,), g,
@@ -304,7 +304,7 @@ class DQUniIF(nn.Module):
                     is_virtual_node=is_virtual_node,
                 )
                 if cfg.use_dqmp:
-                    e_aug = self.dqmp(e_aug, qhat_aug, edge_index_aug, is_virtual_node)
+                    e_aug = self.dqmp(e_aug, qhat_aug, edge_index_aug, is_virtual_node, node_attr=h, batch=batch_aug)
                 edge_mask_eligible = ~(
                     is_virtual_node[edge_index_aug[0]] | is_virtual_node[edge_index_aug[1]]
                 )
@@ -313,7 +313,7 @@ class DQUniIF(nn.Module):
                                    atom_mask, seq_pos, chain_id,
                                    edge_type=edge_type)
                 if cfg.use_dqmp:
-                    e = self.dqmp(e, qhat, edge_index)
+                    e = self.dqmp(e, qhat, edge_index, node_attr=h[:N_real], batch=batch)
                 pad_e = h.new_zeros(extra_edges.size(1), cfg.d_hidden)
                 e_aug = torch.cat([e, pad_e], dim=0)
                 edge_mask_eligible = torch.zeros(
@@ -327,7 +327,7 @@ class DQUniIF(nn.Module):
                                    atom_mask, seq_pos, chain_id,
                                    edge_type=edge_type_aug)
             if cfg.use_dqmp:
-                e_aug = self.dqmp(e_aug, qhat, edge_index_aug)
+                e_aug = self.dqmp(e_aug, qhat, edge_index_aug, node_attr=h, batch=batch)
             edge_mask_eligible = torch.ones(
                 edge_index_aug.size(1), dtype=torch.bool, device=h.device
             )
@@ -343,7 +343,7 @@ class DQUniIF(nn.Module):
         layer_outputs = []
         layer_seq_pos = seq_pos_aug if cfg.use_seq_attn_bias else None
         layer_chain_id = chain_id_aug if cfg.use_seq_attn_bias else None
-        layer_virtual_mask = is_virtual_node if cfg.use_seq_attn_bias else None
+        layer_virtual_mask = is_virtual_node
         for layer in self.layers:
             h, e_aug = layer(
                 h,

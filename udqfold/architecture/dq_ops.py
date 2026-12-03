@@ -44,7 +44,7 @@ def q_conj(q: torch.Tensor) -> torch.Tensor:
 
 
 def q_normalize(q: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    return q / (q.norm(dim=-1, keepdim=True) + eps)
+    return q / q.norm(dim=-1, keepdim=True).clamp_min(eps)
 
 
 def q_from_matrix(R: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
@@ -156,20 +156,21 @@ def dq_normalize(qhat: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     Project onto the unit-DQ manifold.
     Enforces ||q_r||=1 and q_r . q_d = 0 (orthogonality constraint).
     """
-    qr, qd = dq_split(qhat)
-    qr = q_normalize(qr, eps)
-    # remove component of q_d along q_r
-    inner = (qr * qd).sum(dim=-1, keepdim=True)
-    qd = qd - inner * qr
-    return torch.cat([qr, qd], dim=-1)
+    qr,qd=dq_split(qhat)
+    norm=qr.norm(dim=-1,keepdim=True).clamp_min(eps)
+    qr,qd=qr/norm,qd/norm
+    qd=qd-(qr*qd).sum(dim=-1,keepdim=True)*qr
+    return torch.cat([qr,qd],dim=-1)
+
 
 
 def dq_sign_align(qhat: torch.Tensor) -> torch.Tensor:
     """Force positive real part of q_r to kill the q ~ -q ambiguity."""
-    qr, qd = dq_split(qhat)
-    sign = torch.where(qr[..., :1] < 0, -torch.ones_like(qr[..., :1]),
-                       torch.ones_like(qr[..., :1]))
-    return torch.cat([qr * sign, qd * sign], dim=-1)
+    qr,qd=dq_split(qhat)
+    pivot=qr.gather(-1,qr.abs().argmax(-1,keepdim=True))
+    sign=torch.where(pivot<0,-torch.ones_like(pivot),torch.ones_like(pivot))
+    return torch.cat([qr*sign,qd*sign],dim=-1)
+
 
 
 def dq_relative(qhat_s: torch.Tensor, qhat_t: torch.Tensor) -> torch.Tensor:
@@ -198,57 +199,23 @@ def dq_translation(qhat: torch.Tensor) -> torch.Tensor:
 # -----------------------------------------------------------------------------
 # SE(3) log map  (tangent-space featurization)
 # -----------------------------------------------------------------------------
-def se3_log(qhat: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-    """
-    Log map of a unit dual quaternion into the SE(3) Lie algebra (twist) in R^6.
-
-    Returns xi = [omega | v] with omega in R^3 (rotation coords) and
-    v in R^3 (translation coords expressed in the local frame of the source).
-
-    For small angle, we fall back to the linear approximation for stability:
-        omega ≈ 2 * vec(q_r),
-        v     ≈ translation.
-    """
-    qhat = dq_sign_align(qhat)
-    qr, _ = dq_split(qhat)
-    w = qr[..., 0].clamp(-1.0 + 1e-7, 1.0 - 1e-7)
-    xyz = qr[..., 1:]
-    sin_half = xyz.norm(dim=-1, keepdim=True).clamp_min(eps)
-    angle = 2.0 * torch.atan2(sin_half.squeeze(-1), w)       # (...,)
-    axis = xyz / sin_half                                    # (..., 3)
-
-    small = (sin_half.squeeze(-1) < eps)
-    # rotation tangent
-    omega_big = angle.unsqueeze(-1) * axis
-    omega_small = 2.0 * xyz         # linear limit
-    omega = torch.where(small.unsqueeze(-1), omega_small, omega_big)
-
-    # translation tangent (express DQ translation in the local frame)
-    t = dq_translation(qhat)         # (...,3)
-    # In many implementations one applies V^{-1}(omega) t to get the exact SE(3)
-    # left-invariant log.  For graph featurization we found the plain t to be
-    # equally effective and far cheaper; we keep it as the default and expose
-    # an exact option for ablation.
-    v = t
-    return torch.cat([omega, v], dim=-1)   # (..., 6)
+def se3_log(qhat: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    return se3_log_exact(qhat,eps)
 
 
-def se3_log_exact(qhat: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
-    """
-    Exact SE(3) log map, v = V^{-1}(omega) t, with Taylor expansion for
-    small angle to avoid division by zero.  Use this for ablations.
-    """
-    xi = se3_log(qhat, eps=eps)
-    omega, t = xi[..., :3], xi[..., 3:]
-    theta = omega.norm(dim=-1, keepdim=True).clamp_min(eps)
-    wx = _skew(omega)
-    I = torch.eye(3, device=qhat.device, dtype=qhat.dtype).expand(*wx.shape)
-    A = torch.sin(theta) / theta
-    B = (1.0 - torch.cos(theta)) / (theta ** 2)
-    V = I + B.unsqueeze(-1) * wx + ((1 - A) / (theta ** 2)).unsqueeze(-1) * (wx @ wx)
-    # V is invertible; solve V v = t
-    v = torch.linalg.solve(V, t.unsqueeze(-1)).squeeze(-1)
-    return torch.cat([omega, v], dim=-1)
+def se3_log_exact(qhat: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    q=dq_normalize(qhat);qr=q[...,:4]
+    pivot=qr.gather(-1,qr.abs().argmax(-1,keepdim=True))
+    sign=torch.where((qr[...,:1]<0)|((qr[...,:1]==0)&(pivot<0)),-1.,1.)
+    q=q*sign;qr=q[...,:4];xyz=qr[...,1:]
+    r=xyz.norm(dim=-1,keepdim=True);theta=2*torch.atan2(r,qr[...,:1].clamp_min(0))
+    omega=torch.where(r>1e-6,theta/r.clamp_min(eps),2+r*r/3)*xyz
+    t=dq_translation(q);W=_skew(omega);theta2=omega.square().sum(-1,keepdim=True)
+    safe=theta.clamp_min(1e-4)
+    c=(1-.5*safe/torch.tan(.5*safe))/safe.square()
+    c=torch.where(theta2<1e-6,1/12+theta2/720+theta2.square()/30240,c)
+    v=t-.5*(W@t.unsqueeze(-1)).squeeze(-1)+c*(W@W@t.unsqueeze(-1)).squeeze(-1)
+    return torch.cat([omega,v],-1)
 
 
 def _skew(v: torch.Tensor) -> torch.Tensor:

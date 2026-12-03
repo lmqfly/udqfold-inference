@@ -29,7 +29,7 @@ from .dq_ops import dq_from_Rt, dq_normalize
 
 
 def _safe_normalize(v: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
-    return v / (v.norm(dim=-1, keepdim=True) + eps)
+    return v / v.norm(dim=-1, keepdim=True).clamp_min(eps)
 
 
 def build_frame_from_three_points(p_origin: torch.Tensor,

@@ -76,7 +76,7 @@ class NodeFeaturizer(nn.Module):
                  d_aux: int = 0):
         super().__init__()
         self.atom_emb = nn.Embedding(n_atom_types, d_atom_emb)
-        in_dim = d_atom_emb + 3 + d_aux
+        in_dim = d_atom_emb + 4 + d_aux
         self.mlp = nn.Sequential(
             nn.Linear(in_dim, d_hidden),
             nn.GELU(),
@@ -95,11 +95,12 @@ class NodeFeaturizer(nn.Module):
         x_local = dq_apply(dq_conj(qhat_exp), atoms_xyz.reshape(n_nodes * n_atoms, 3))
         x_local = torch.nan_to_num(x_local.reshape(n_nodes, n_atoms, 3))
 
-        feats = [self.atom_emb(atoms_type), x_local]
+        x_local=x_local.to(self.atom_emb.weight.dtype)
+        feats = [self.atom_emb(atoms_type), x_local, x_local.norm(dim=-1,keepdim=True)]
         if aux is not None:
             feats.append(aux)
         h_atom = self.mlp(torch.cat(feats, dim=-1))
-        return _masked_mean(h_atom, atom_mask)
+        return torch.nn.functional.layer_norm(_masked_mean(h_atom, atom_mask),(h_atom.shape[-1],))
 
 
 class EdgeFeaturizer(nn.Module):
@@ -205,7 +206,7 @@ class EdgeFeaturizer(nn.Module):
         else:
             direction = _safe_normalize(c_t - c_s)
             pose_in = torch.cat([rbf, direction], dim=-1)
-        h_pose = self.pose_mlp(torch.nan_to_num(pose_in))
+        h_pose = self.pose_mlp(torch.nan_to_num(pose_in).to(self.pose_mlp[0].weight.dtype))
 
         if self.use_atom_context:
             atoms_xyz, atom_mask = _sanitize_atoms(atoms_xyz, atom_mask)
@@ -213,7 +214,7 @@ class EdgeFeaturizer(nn.Module):
             if is_virtual_node is not None:
                 real_edge = ~(is_virtual_node[s] | is_virtual_node[t])
 
-            h_ctx = qhat.new_zeros(s.size(0), self.d_out)
+            h_ctx = self.ctx_mlp[0].weight.new_zeros(s.size(0), self.d_out)
             if bool(real_edge.any()):
                 s_real = s[real_edge]
                 t_real = t[real_edge]
@@ -232,13 +233,12 @@ class EdgeFeaturizer(nn.Module):
 
                 zs = self.ctx_atom_emb(atoms_type[s_real])
                 zt = self.ctx_atom_emb(atoms_type[t_real])
-                zs_mean = _masked_mean(zs, atom_mask[s_real])
-                zt_mean = _masked_mean(zt, atom_mask[t_real])
-                xs_mean = _masked_mean(xs_local, atom_mask[s_real])
-                xt_mean = _masked_mean(xt_in_s, atom_mask[t_real])
+                count=n_atoms
+                pair=torch.cat([zs[:,:,None,:].expand(-1,-1,count,-1),zt[:,None,:,:].expand(-1,count,-1,-1),xs_local[:,:,None,:].expand(-1,-1,count,-1),xt_in_s[:,None,:,:].expand(-1,count,-1,-1)],dim=-1)
+                mask=atom_mask[s_real,:,None]&atom_mask[t_real,None,:]
+                encoded=self.ctx_mlp(pair.to(self.ctx_mlp[0].weight.dtype))
+                h_ctx[real_edge]=(encoded*mask[...,None]).sum((1,2))/mask.sum((1,2)).clamp_min(1)[:,None]
 
-                ctx_in = torch.cat([zs_mean, zt_mean, xs_mean, xt_mean], dim=-1)
-                h_ctx[real_edge] = self.ctx_mlp(ctx_in)
         else:
             h_ctx = None
 
@@ -270,7 +270,7 @@ class EdgeFeaturizer(nn.Module):
             edge_type = edge_type.clamp(0, self.n_edge_types - 1)
             aux_parts.append(self.edge_type_emb(edge_type))
         aux_in = torch.cat(aux_parts, dim=-1)
-        h_aux = self.aux_mlp(aux_in)
+        h_aux = self.aux_mlp(aux_in.to(self.aux_mlp[0].weight.dtype))
 
         parts = [h_pose] + ([h_ctx] if h_ctx is not None else []) + [h_aux]
         return self.fuse(torch.cat(parts, dim=-1))

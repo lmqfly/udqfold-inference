@@ -153,7 +153,7 @@ class BlockGATLayer(nn.Module):
             rbf,
             virt_align,
         ], dim=-1)
-        g_e = self.virt_mlp(torch.nan_to_num(virt_in))
+        g_e = self.virt_mlp(torch.nan_to_num(virt_in).to(e.dtype))
         return self.virt_merge(torch.cat([e, g_e], dim=-1))
 
     # .........................................................................
@@ -178,7 +178,10 @@ class BlockGATLayer(nn.Module):
             if virt_ctx is not None:
                 e = e + self.drop(self.virt_mlp(virt_ctx))
             elif qhat is not None:
-                e = e + self.drop(self._virtual_atom_context(x, e, edge_index, qhat))
+                real=torch.ones(src.size(0),device=src.device,dtype=torch.bool) if is_virtual_node is None else ~(is_virtual_node[src]|is_virtual_node[dst])
+                context=torch.zeros_like(e)
+                if real.any(): context[real]=self._virtual_atom_context(x,e[real],edge_index[:,real],qhat)
+                e=e+self.drop(context)
 
         # ---- Gated edge attention: aggregate edges only --------------------
         scores = self.att(torch.cat([x[src], e, x[dst]], dim=-1)).squeeze(-1)
