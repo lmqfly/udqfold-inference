@@ -35,20 +35,34 @@ class DualQuaternionMessagePassing(nn.Module):
         real_ids=real.nonzero().flatten()
         active=(real[src]&real[dst]&(src!=dst)).nonzero().flatten()
         result=torch.zeros_like(edge_attr)
-        # Chunk central edges to bound motif activation memory.
-        for edges in active.split(128):
+        if not len(active):return edge_attr
+        # Compute distances once per node, not once for every central edge.
+        distance=torch.cdist(centers[real_ids].unsqueeze(0),centers[real_ids].unsqueeze(0)).squeeze(0)
+        valid=(batch[real_ids,None]==batch[real_ids][None,:])&~torch.eye(len(real_ids),device=qhat.device,dtype=torch.bool)
+        distance=distance.masked_fill(~valid,float('inf'))
+        rank=min(self.top_k+1,len(real_ids))
+        cutoff=distance.kthvalue(rank,dim=1).values
+        eligible=valid&(distance<=cutoff[:,None]+1e-6*cutoff[:,None].abs().clamp_min(1))
+        row,col=eligible.nonzero(as_tuple=True)
+        counts=eligible.sum(-1);width=int(counts.max())
+        if width==0:return edge_attr
+        offset=counts.cumsum(0)-counts
+        slot=torch.arange(len(row),device=qhat.device)-offset[row]
+        pool=torch.zeros(len(real_ids),width,device=qhat.device,dtype=torch.long)
+        pool_dist=distance.new_full((len(real_ids),width),float('inf'))
+        pool_valid=torch.zeros_like(pool,dtype=torch.bool)
+        pool[row,slot]=real_ids[col];pool_dist[row,slot]=distance[row,col];pool_valid[row,slot]=True
+        inverse=torch.full((len(qhat),),-1,device=qhat.device,dtype=torch.long)
+        inverse[real_ids]=torch.arange(len(real_ids),device=qhat.device)
+        for edges in active.split(8192):
             i,j=src[edges],dst[edges];outputs=[]
             for branch,(center,other) in enumerate([(i,j),(j,i)]):
-                distance=torch.cdist(centers[center].unsqueeze(0),centers[real_ids].unsqueeze(0)).squeeze(0)
-                allowed=(batch[center,None]==batch[real_ids][None,:])&(real_ids[None,:]!=center[:,None])&(real_ids[None,:]!=other[:,None])
-                distance=distance.masked_fill(~allowed,float('inf'))
-                rank=min(max(self.top_k,1),len(real_ids))
-                if rank==0:
-                    outputs.append(torch.zeros_like(edge_attr[edges]));continue
-                cutoff=distance.kthvalue(rank,dim=1).values
-                # Include every exact/near distance tie at the cutoff.
-                selected=allowed&(distance<=cutoff[:,None]+1e-6*cutoff[:,None].abs().clamp_min(1))
-                row,col=selected.nonzero(as_tuple=True);k=real_ids[col]
+                r=inverse[center];candidates=pool[r]
+                allowed=pool_valid[r]&(candidates!=other[:,None])
+                d=pool_dist[r].masked_fill(~allowed,float('inf'))
+                cutoff=d.kthvalue(min(self.top_k,width),dim=1).values
+                selected=allowed&(d<=cutoff[:,None]+1e-6*cutoff[:,None].abs().clamp_min(1))
+                row,col=selected.nonzero(as_tuple=True);k=candidates[row,col]
                 if not len(row):
                     outputs.append(torch.zeros_like(edge_attr[edges]));continue
                 c,o=center[row],other[row]
