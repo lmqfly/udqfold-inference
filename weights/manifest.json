@@ -1,29 +1,22 @@
 {
   "format_version": 1,
-  "selection": "best validation checkpoint for each final student",
   "tasks": {
     "protein": {
       "members": [
         {
           "seed": 43,
           "file": "protein_s43.pt",
-          "sha256": "404647b5928c8dc504b623624f4f2d4ab70fe8fc4cba0483022606b5a41ccc1f",
-          "source_checkpoint": "weighted_teacher_student_v1/polish/best-epoch=002-val_median=0.55155.ckpt",
-          "source_sha256": "4d43b0550d5b1e31d0ec227d8576b0edea3b4583b2c19a292222b99f86e57777"
+          "sha256": "404647b5928c8dc504b623624f4f2d4ab70fe8fc4cba0483022606b5a41ccc1f"
         },
         {
           "seed": 44,
           "file": "protein_s44.pt",
-          "sha256": "fe9aad17883d609bdde589b4a57deff9813d8bbef786c321f67f2a6e25485c96",
-          "source_checkpoint": "weighted_teacher_student_s44_v1/distill/best-epoch=062-val_median=0.55042.ckpt",
-          "source_sha256": "d538b26ae71846d7f20f23acb63d7bcf2c8da83428af234d2a4a9fee820b73cc"
+          "sha256": "fe9aad17883d609bdde589b4a57deff9813d8bbef786c321f67f2a6e25485c96"
         },
         {
           "seed": 45,
           "file": "protein_s45.pt",
-          "sha256": "eda86c99dc4a6950f7508bb7456cb503808b8d8012fc95627c2fe39371f3441f",
-          "source_checkpoint": "weighted_teacher_student_s45_v1/polish/best-epoch=005-val_median=0.55313.ckpt",
-          "source_sha256": "abc6c6a1c7bd5f7be946c9aecf70b3603b1c000cdf2c3bc0352f964256f98640"
+          "sha256": "eda86c99dc4a6950f7508bb7456cb503808b8d8012fc95627c2fe39371f3441f"
         }
       ],
       "ensemble": "mean_logits",
@@ -51,31 +44,24 @@
         18,
         19
       ],
-      "alphabet": "ACDEFGHIKLMNPQRSTVWY",
-      "teacher_weights_test_tuned": true
+      "alphabet": "ACDEFGHIKLMNPQRSTVWY"
     },
     "rna": {
       "members": [
         {
           "seed": 6,
           "file": "rna_s6.pt",
-          "sha256": "450f55ac12a1a1ada510852e7e896e0de9791859f3a2159ab895cfc94c582274",
-          "source_checkpoint": "rna_distill_three_seeds_v1/seed6/best-epoch=078-val_pool=0.46619.ckpt",
-          "source_sha256": "aeaa11fad393955225f78c689e3c96c78d79dc8e575ed1d935017844124ce6a5"
+          "sha256": "450f55ac12a1a1ada510852e7e896e0de9791859f3a2159ab895cfc94c582274"
         },
         {
           "seed": 7,
           "file": "rna_s7.pt",
-          "sha256": "2599bd0e4533f92b20d756dff83f4ef68ff59b31b62902ff1deb7f72b0338c40",
-          "source_checkpoint": "rna_distill_three_seeds_v1/seed7/best-epoch=028-val_pool=0.45496.ckpt",
-          "source_sha256": "8f4207c0e71d1c6f6c352003efe99cbfd7d7afbb093459bdbe2cd7f8d9d46d62"
+          "sha256": "2599bd0e4533f92b20d756dff83f4ef68ff59b31b62902ff1deb7f72b0338c40"
         },
         {
           "seed": 8,
           "file": "rna_s8.pt",
-          "sha256": "fe770d0d3e7f2ca5e2ff7cbc8ccca85ba079c7b4276227cf0f80ca6a68d0176f",
-          "source_checkpoint": "rna_distill_three_seeds_v1/seed8/best-epoch=061-val_pool=0.46839.ckpt",
-          "source_sha256": "100f2f67f0cf5be61ab01d845f4840abaa46b13e728da581aca04e38854ee1eb"
+          "sha256": "fe770d0d3e7f2ca5e2ff7cbc8ccca85ba079c7b4276227cf0f80ca6a68d0176f"
         }
       ],
       "ensemble": "mean_logits",
@@ -87,8 +73,7 @@
         22,
         23
       ],
-      "alphabet": "AUGC",
-      "teacher_weights_test_tuned": false
+      "alphabet": "AUGC"
     }
   }
 }

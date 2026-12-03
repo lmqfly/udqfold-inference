@@ -1,4 +1,4 @@
-"""Inference-only student loading and sequence decoding."""
+"""Model loading and structure-conditioned sequence prediction."""
 
 import hashlib
 import json
@@ -105,6 +105,5 @@ class Predictor:
             "ensemble": "mean_raw_logits", "temperature": temperature,
             "num_sequences": num_sequences, "seed": seed,
             "chains_independent": True, "chains": chain_metadata,
-            "teacher_weights_test_tuned": self.spec["teacher_weights_test_tuned"],
         }
         return "".join(records), metadata
