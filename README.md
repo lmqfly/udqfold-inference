@@ -2,7 +2,6 @@
 
 Structure-conditioned sequence prediction for protein and RNA backbones.
 
-> Parameter refresh is in progress. This branch contains the revised architecture; use the default branch for the preceding compatible inference release.
 
 [![UDQFold overview](assets/udqfold_overview.png)](assets/udqfold_overview.pdf)
 
@@ -60,6 +59,6 @@ Graphs use directed kNN, with k=30 and no self-loops for protein, and k=29 with 
 python tests/test_invariance.py
 ```
 
-The tests activate a nonzero motif output and exercise 100 random rotations/translations, UDQ sign choices, edge permutations and node relabelings for each task in float64, including finite backward checks. These are finite property checks, not a proof for every structure or dtype. Geometry uses higher precision before neural feature projection. Revised-architecture benchmark results are pending; previous-release scores are not attributed to this version.
+The tests activate a nonzero motif output and exercise 100 random rotations/translations, UDQ sign choices, edge permutations and node relabelings for each task in float64, including finite backward checks. These are finite property checks, not a proof for every structure or dtype. Geometry uses higher precision before neural feature projection.
 
 Model filenames, alphabets and SHA256 checksums are recorded in `weights/manifest.json`. Parameter files contain only the architecture configuration and model tensors; initialization verifies hashes and strict shape compatibility.
