@@ -14,6 +14,8 @@ from .dq_ops import (
     dq_apply,
     dq_conj,
     dq_relative,
+    dq_normalize,
+    dq_sign_align,
     dq_translation,
     se3_log,
     se3_log_exact,
@@ -82,6 +84,8 @@ class NodeFeaturizer(nn.Module):
             nn.GELU(),
             nn.Linear(d_hidden, d_out),
         )
+        self.pool_projection = nn.Sequential(nn.Linear(d_out, d_out), nn.GELU(), nn.Linear(d_out, d_out))
+        self.norm = nn.LayerNorm(d_out)
 
     def forward(self,
                 qhat: torch.Tensor,
@@ -100,17 +104,17 @@ class NodeFeaturizer(nn.Module):
         if aux is not None:
             feats.append(aux)
         h_atom = self.mlp(torch.cat(feats, dim=-1))
-        return torch.nn.functional.layer_norm(_masked_mean(h_atom, atom_mask),(h_atom.shape[-1],))
+        return self.norm(self.pool_projection(_masked_mean(h_atom, atom_mask)))
 
 
 class EdgeFeaturizer(nn.Module):
     """
-    Original DQ-centric edge featurizer kept for backward compatibility.
+    Manuscript edge feature branches.
 
     Three branches, summed by a final MLP:
-        pose_branch      : MLP( xi, ||omega||, ||v||, cos_theta, sin_theta )
-        atom_context     : MLP over atoms of t transformed into the local frame of s
-        auxiliary        : RBF(distance), seq-gap embedding, chain-same flag
+        pose_branch      : MLP(xi, ||omega||, ||v||)
+        atom_context     : shared MLP over every ordered source/target slot pair
+        auxiliary        : distance, seq gap, chain/direction and edge type
     """
     def __init__(self,
                  n_atom_types: int,
@@ -138,7 +142,7 @@ class EdgeFeaturizer(nn.Module):
         self.n_edge_types = n_edge_types
 
         if use_rel_dq and use_log:
-            pose_in_dim = 10
+            pose_in_dim = 8
         elif use_rel_dq and not use_log:
             pose_in_dim = 8
         else:
@@ -159,6 +163,7 @@ class EdgeFeaturizer(nn.Module):
 
         self.rbf = RBF(0.0, 20.0, n_rbf)
         self.seq_emb = nn.Embedding(2 * max_seq_gap + 1, d_atom_emb)
+        self.interchain_emb = nn.Parameter(torch.zeros(d_atom_emb))
         self.max_seq_gap = max_seq_gap
         if use_edge_type:
             self.edge_type_emb = nn.Embedding(n_edge_types, d_edge_type_emb)
@@ -177,6 +182,7 @@ class EdgeFeaturizer(nn.Module):
             nn.GELU(),
             nn.Linear(d_hidden, d_out),
         )
+        self.norm = nn.LayerNorm(d_out)
 
     def forward(self,
                 qhat: torch.Tensor,
@@ -192,15 +198,13 @@ class EdgeFeaturizer(nn.Module):
         rbf = self.rbf((c_s - c_t).norm(dim=-1))
 
         if self.use_rel_dq:
-            qhat_st = dq_relative(qhat_s, qhat_t)
+            qhat_st = dq_sign_align(dq_normalize(dq_relative(qhat_s, qhat_t)))
             if self.use_log:
                 xi = (se3_log_exact if self.use_exact_log else se3_log)(qhat_st)
                 omega, v = xi[..., :3], xi[..., 3:]
                 w_norm = omega.norm(dim=-1, keepdim=True)
                 v_norm = v.norm(dim=-1, keepdim=True)
-                half = 0.5 * w_norm
-                pose_in = torch.cat([xi, w_norm, v_norm,
-                                     torch.cos(half), torch.sin(half)], dim=-1)
+                pose_in = torch.cat([xi, w_norm, v_norm], dim=-1)
             else:
                 pose_in = qhat_st
         else:
@@ -247,7 +251,9 @@ class EdgeFeaturizer(nn.Module):
                                                   self.max_seq_gap) + self.max_seq_gap
             gap_emb = self.seq_emb(gap.long())
             same_chain = (chain_id[s] == chain_id[t]).float().unsqueeze(-1)
+            gap_emb = torch.where(same_chain.bool(), gap_emb, self.interchain_emb)
             forward = (seq_pos[t] > seq_pos[s]).float().unsqueeze(-1)
+            forward = forward * same_chain
             if is_virtual_node is not None:
                 edge_is_virtual = (is_virtual_node[s] | is_virtual_node[t]).unsqueeze(-1)
                 gap_emb = torch.where(edge_is_virtual, torch.zeros_like(gap_emb), gap_emb)
@@ -273,4 +279,4 @@ class EdgeFeaturizer(nn.Module):
         h_aux = self.aux_mlp(aux_in.to(self.aux_mlp[0].weight.dtype))
 
         parts = [h_pose] + ([h_ctx] if h_ctx is not None else []) + [h_aux]
-        return self.fuse(torch.cat(parts, dim=-1))
+        return self.norm(self.fuse(torch.cat(parts, dim=-1)))

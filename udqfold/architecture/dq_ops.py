@@ -164,10 +164,12 @@ def dq_normalize(qhat: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
 
 
 
-def dq_sign_align(qhat: torch.Tensor) -> torch.Tensor:
-    """Force positive real part of q_r to kill the q ~ -q ambiguity."""
+def dq_sign_align(qhat: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
+    """Manuscript Can: scalar positive, vector pivot when |scalar|<=eps."""
     qr,qd=dq_split(qhat)
-    pivot=qr.gather(-1,qr.abs().argmax(-1,keepdim=True))
+    vector=qr[...,1:]
+    pivot=vector.gather(-1,vector.abs().argmax(-1,keepdim=True))
+    pivot=torch.where(qr[...,:1].abs()>eps,qr[...,:1],pivot)
     sign=torch.where(pivot<0,-torch.ones_like(pivot),torch.ones_like(pivot))
     return torch.cat([qr*sign,qd*sign],dim=-1)
 

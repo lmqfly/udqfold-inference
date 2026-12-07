@@ -12,13 +12,13 @@ def main():
     parser.add_argument("--task", choices=["protein", "rna"], required=True)
     parser.add_argument("--input", type=Path, required=True, help="PDB or mmCIF, first model only")
     parser.add_argument("--output", type=Path, default=Path("-"), help="FASTA path; - for stdout (default)")
-    parser.add_argument("--chains", nargs="+", help="Chain IDs, e.g. --chains A B; each chain is modeled independently")
+    parser.add_argument("--chains", nargs="+", help="Chain IDs, e.g. --chains A B; modeled jointly with spatial cross-chain contacts")
     parser.add_argument("--device", default="auto", help="auto, cpu, cuda, or cuda:0")
     parser.add_argument("--member", default="all", help="all (default ensemble), or a task-specific seed")
     parser.add_argument("--temperature", type=float, default=0.0, help="0: argmax; positive: sample from softmax(logits/T)")
     parser.add_argument("--num-sequences", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--skip-missing", action="store_true", help="Omit residues with missing backbone atoms (otherwise error)")
+    parser.add_argument("--strict-structure", action="store_true", help="Error on incomplete/degenerate blocks instead of filtering them")
     parser.add_argument("--metadata", type=Path, help="Optional JSON with residue numbering and skipped residues")
     parser.add_argument("--threads", type=int, default=4, help="PyTorch CPU threads")
     args = parser.parse_args()
@@ -40,7 +40,7 @@ def main():
         torch.set_num_threads(args.threads)
         if not torch.isfinite(torch.tensor(args.temperature)):
             parser.error("temperature must be finite")
-        structures = read_structure(args.input, args.task, chains=args.chains, skip_missing=args.skip_missing)
+        structures = read_structure(args.input, args.task, chains=args.chains, skip_missing=not args.strict_structure)
         for chain in structures:
             if chain.skipped_residues:
                 print(f"Warning: chain {chain.chain_id}: omitted {len(chain.skipped_residues)} incomplete residues; use --metadata for residue mapping.", file=sys.stderr)

@@ -1,64 +1,108 @@
-# UDQFold
+# UDQFold: manuscript architecture
 
 Structure-conditioned sequence prediction for protein and RNA backbones.
 
-
-[![UDQFold overview](assets/udqfold_overview.png)](assets/udqfold_overview.pdf)
+This branch implements the manuscript architecture and its operator contracts.
+Compatible trained format-3 parameters are not yet available. The default `main`
+branch retains the preceding compatible inference release. Format-2 parameters
+cannot be loaded into this architecture, and previous-release benchmark scores
+are not attributed to this branch.
 
 ## Architecture
 
-UDQFold constructs local rigid frames and represents relative poses with unit dual quaternions. PI-UDQMP constructs source- and target-centered rigid-motion triplets, encodes exact SE(3) logarithms and Lie-bracket descriptors, and aggregates the unordered motif sets with shared attention. The current implementation applies this enhancement once before the BlockGAT stack.
+```mermaid
+flowchart LR
+    A[Protein 4 slots / RNA 7 slots] --> B[Valid blocks and local UDQ frames]
+    B --> C[Symmetric spatial + sequence graph]
+    C --> D[Initial node and edge encoders]
+    D --> E[PI-UDQMP with current states]
+    E --> F[BlockGAT]
+    F -->|Repeat for each layer| E
+    F --> G[Last-layer real-node head]
+    G --> H[20 protein / 4 RNA classes]
+```
 
-Motif neighborhoods use spatial distance with all cutoff ties included. Neither edge storage positions nor node identifiers break geometric ties. Motifs exclude self-loops and feature-only virtual nodes. Global nodes propagate learned features without contributing physical poses or geometric virtual edges.
+Protein blocks use `(N, CA, C, O)`. RNA blocks use all seven common slots
+`(P, O5', C5', C4', C3', O3', C1')`. Local frames use `(origin, axis, plane)`
+atoms `(CA, N, C)` for protein and `(C4', P, C1')` for RNA. Missing, nonfinite,
+or degenerate blocks are filtered before graph construction. C1' must be measured
+in the input structure; it is never estimated from six-slot coordinates.
 
-Node features combine atom embeddings, local coordinates and coordinate norms. Directed atom context is encoded over masked atom-slot pairs before pooling. Real-node virtual-atom interactions remain available inside BlockGAT.
+Spatial kNN contacts are symmetrized and combined with consecutive sequence
+edges inside each valid chain segment. All distance-cutoff ties are retained.
+Overlapping spatial and sequential contacts have a combined edge type.
+RNA self-loops follow the explicit setting in the manuscript's efficiency section;
+they participate only in BlockGAT, never as motif centers or motif neighbors.
+Selected chains are modeled jointly: spatial contacts may cross chains, while sequence
+edges never cross chains or invalid segments. Different molecules in a batch
+remain isolated.
 
-Protein and RNA use separate model parameters. Default predictions average the raw logits of three models per task before decoding. No native sequence is supplied as a feature.
+Every layer performs **PI-UDQMP followed by BlockGAT**, using that layer's current
+node and edge states. Source- and target-centered motifs enumerate the full real
+graph neighborhoods, excluding the central edge's other endpoint and self-loops.
+No motif Top-K truncation, score-ranked neighbor product, or adjacency-position
+sampling is used. Relative poses, exact role-ordered compositions, SE(3) logs,
+and Lie brackets are computed from canonical projected unit dual quaternions.
+Static geometry can be cached once; learned motif messages are recomputed at
+every layer.
 
-## Installation
+Independent source/target motif encoders feed shared-within-set multihead
+score/value maps. Softmax-weighted aggregation removes motif enumeration order.
+Branch cardinalities and empty-branch flags enter the geometric residual MLP.
+An edge-dependent **vector** sigmoid gate is predicted from the central edge and
+both branch messages, followed by the residual **LayerNorm** in the manuscript.
+Feature-only virtual nodes and their learned incident-edge constants participate
+only in BlockGAT. They have no geometric poses and never enter PI-UDQMP.
 
-Use Python 3.10+ and install a PyTorch build appropriate for CPU or your CUDA driver:
+The prediction head consumes the last-layer real-node states, producing 20
+protein or **4 RNA logits**. The provided supervised objective is the manuscript's
+mean cross-entropy over valid real blocks. Native sequence identities are never
+encoder inputs.
+
+See [the formula-to-code mapping](docs/PAPER_ALIGNMENT.md) for the implemented
+equations, explicit configuration choices and numerical qualifications.
+
+## Installation and inference
+
+Use Python 3.10+ and an appropriate PyTorch build:
 
 ```bash
-git clone https://github.com/lmqfly/udqfold-inference.git
-cd udqfold-inference
 python -m pip install -r requirements.txt
 ```
 
-## Inference
+After compatible format-3 parameters have been installed and listed with their
+SHA256 checksums in `weights/manifest.json`:
 
 ```bash
-python predict.py --task protein --input protein.pdb --output protein.fasta
-python predict.py --task rna --input rna.cif --output rna.fasta
-```
-
-PDB and mmCIF are supported. Select chains, device and optional residue mapping:
-
-```bash
-python predict.py --task protein --input complex.cif --chains A B --device cuda:0 --metadata mapping.json --output designs.fasta
-```
-
-Use `--member 43` for one protein model, or `--member 6` for one RNA model. Default `--member all` averages three models. For sampling, set a positive temperature:
-
-```bash
-python predict.py --task rna --input rna.cif --temperature 0.5 --num-sequences 5 --seed 42 --output candidates.fasta
+python predict.py --task protein --input complex.pdb --chains A B --output designs.fasta --metadata mapping.json
+python predict.py --task rna --input backbone.cif --output rna.fasta --metadata mapping.json
 python predict.py --help
 ```
 
-## Input requirements
+Default inference averages the raw logits of all installed members before
+decoding. `--member`, `--temperature`, `--num-sequences`, `--seed`, `--device`,
+and `--threads` control member selection, sampling and execution. The first
+structural model is used. Incomplete or degenerate residues are omitted with
+mapping metadata; `--strict-structure` turns these omissions into errors.
+Residues absent from coordinates are not reconstructed from SEQRES. Author
+numbering breaks and removed blocks split sequence-edge segments. Metadata
+records author residue identifiers; those identifiers are not neural features.
 
-Protein residues require N, CA, C and O; local frames use CA as origin with N and C as references. RNA residues require P, O5', C5', C4', C3' and O3'; local frames use O5' as origin with P and C5' as references. Legacy star atom names are normalized. RNA outputs A/U/G/C; DNA is unsupported.
-
-The first structural model is used. Selected chains are processed independently, so inter-chain interfaces are not jointly modeled. Missing backbone atoms raise an error; `--skip-missing --metadata mapping.json` explicitly omits incomplete residues and records correspondence. Unresolved residues are not rebuilt from SEQRES.
-
-Graphs use directed kNN, with k=30 and no self-loops for protein, and k=29 with self-loops for RNA. No explicit sequential edges are added. Degenerate local frames and distance-boundary numerical ambiguities require care; no universal finite-precision error bound is claimed.
-
-## Numerical checks
+## CPU verification
 
 ```bash
-python tests/test_invariance.py
+CUDA_VISIBLE_DEVICES="" python -m unittest discover -s tests -p 'test_*.py' -v
+CUDA_VISIBLE_DEVICES="" python tests/test_invariance.py
 ```
 
-The tests activate a nonzero motif output and exercise 100 random rotations/translations, UDQ sign choices, edge permutations and node relabelings for each task in float64, including finite backward checks. These are finite property checks, not a proof for every structure or dtype. Geometry uses higher precision before neural feature projection.
+Tests exercise graph symmetry and sequence breaks, exact rigid-motion composition,
+Lie brackets against homogeneous-matrix commutators, full motif neighborhoods,
+per-layer hidden-state updates, count features and vector gates, four-class RNA
+heads, batching isolation, finite backward gradients and checkpointing parity.
+The invariance checks use nonzero geometric residuals and 100 random trials for
+each transformation/property and modality in float64; a separate 100-trial check
+uses float32 neural parameters with float64 input geometry. Finite checks are not a
+universal error bound for every input or dtype. Coordinates and rigid geometry
+retain float64 precision before projection into neural feature dtype.
 
-Model filenames, alphabets and SHA256 checksums are recorded in `weights/manifest.json`. Parameter files contain only the architecture configuration and model tensors; initialization verifies hashes and strict shape compatibility.
+No training run or benchmark-reproduction claim is bundled with this branch.

@@ -1,417 +1,134 @@
-# -*- coding: utf-8 -*-
-"""
-model.py
---------
-DQ-UniIF : Dual-quaternion-aware unified inverse folding model.
+"""Manuscript architecture: per-layer PI-UDQMP followed by BlockGAT.
 
-Pipeline
-    1. Build per-block unit dual quaternion from the local frame.
-    2. Featurize nodes  (atoms in local DQ frame).
-    3. Featurize edges  (Log(relative DQ) + directed atom context + aux).
-    4. (Optionally) attach global virtual blocks for long-range dependencies.
-    5. L layers of BlockGAT.
-    6. Linear head -> per-block class logits.
-
-Notes
-    * Keeps UniIF's backbone so ablations can be done cleanly ("-DQ" = replace
-      the featurizer with frame-based features; "-Log" = drop se3_log and feed
-      raw qhat_st; "-AtomCtx" = drop the directed atom-context branch; etc.).
-    * Input expected: a single batched graph (concatenated along N),
-      `batch` vector mapping each block to its molecule index.  This matches
-      PyG conventions used throughout the A4Bio repos.
+Explicitly fixed by the manuscript: common slots and frames; symmetric spatial
+plus sequence graph; full source/target motif sets; exact poses/logs/brackets;
+set attention; count features; state-conditioned vector gate; residual LN;
+feature-only virtual nodes; last-layer real-node prediction; CE supervision.
+Widths, head counts, temperature and number of layers are exposed choices where
+the supplied manuscript does not provide numerical values. Format-2 weights are
+incompatible and must not be loaded into this architecture.
 """
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Optional
-
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
-
-from .data_adapter import EDGE_TYPE_KNN, EDGE_TYPE_VIRTUAL, N_EDGE_TYPES
+from torch import nn
+from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
+from .data_adapter import ATOM_VOCAB, N_EDGE_TYPES, frame_validity
 from .featurizer import NodeFeaturizer, EdgeFeaturizer
+from .frames import build_protein_frames, build_rna_frames
+from .dq_ops import dq_normalize
+from .dqmp import DualQuaternionMessagePassing, prepare_motifs
 from .block_gat import BlockGATLayer
-from .virtual_blocks import VirtualBlocks
-from .dqmp import DualQuaternionMessagePassing
 
 
-# =============================================================================
-# Config
-# =============================================================================
 @dataclass
 class DQUniIFConfig:
-    # data
-    n_classes: int = 20           # 20 for protein, 33 for ProteinInvBench-style RNA
-    n_atom_types: int = 11        # element / heavy-atom type vocabulary
-    # featurizer
+    task: str = 'protein'
+    n_classes: int = 20
+    n_atom_types: int = len(ATOM_VOCAB)
     d_hidden: int = 128
     d_atom_emb: int = 16
     d_edge_type_emb: int = 8
     n_edge_types: int = N_EDGE_TYPES
     n_rbf: int = 16
     max_seq_gap: int = 32
-    edge_mode: str = "dq"        # legacy option; pure DQ only
-    n_geom_virtual_atoms: int = 3  # legacy field kept for old checkpoints
-    # backbone
-    n_layers: int = 6
+    n_layers: int = 10
+    motif_heads: int = 4
+    motif_temperature: float = 1.
+    gat_heads: int = 4
     n_virtual: int = 3
-    use_virtual_blocks: bool = True
-    use_virtual_block_geom: bool = False
-    use_virtual_atoms: bool = False
-    n_virtual_atoms: int = 3
-    use_layer_aggregation: bool = False
-    layer_aggregation_mode: str = "sigmoid_sum"  # "sigmoid_sum" for old checkpoints, "softmax" for new runs
-    aggregate_edges_to_source: bool = False
-    use_batch_gate: bool = False
-    dropout: float = 0.05
-    # ablation switches (match §5.6 of DQ_Unif outline)
-    use_rel_dq: bool = True
-    use_log: bool = True
-    use_atom_context: bool = True
-    use_seq_feat: bool = True
-    use_edge_type: bool = False
-    use_seq_attn_bias: bool = False
-    use_dqmp: bool = True
-    dqmp_top_k: int = 6
-    dqmp_dropout: float = 0.0
-    dqmp_feature_mode: str = "raw"
-    use_head_adapter: bool = False
-    head_adapter_hidden: int = 0
-    head_adapter_dropout: float = 0.0
-    # misc
-    use_exact_log: bool = True
-    mask_rate: float = 0.0
+    dropout: float = .05
+    motif_chunk_size: int = 4096
+    activation_checkpointing: bool = True
+
+    @classmethod
+    def for_task(cls, task, **kwargs):
+        if task not in ['protein','rna']:
+            raise ValueError('Expected protein or rna')
+        return cls(task=task,n_classes=20 if task=='protein' else 4,**kwargs)
 
 
-# =============================================================================
-# Model
-# =============================================================================
 class DQUniIF(nn.Module):
-    def __init__(self, cfg: DQUniIFConfig):
-        super().__init__()
-        self.cfg = cfg
-        if cfg.use_virtual_block_geom: raise ValueError("Virtual nodes must be feature-only in v2")
-        if cfg.edge_mode != "dq":
-            raise ValueError("hybrid mode has been removed; use the pure DQ presets")
+    def __init__(self,cfg):
+        super().__init__(); self.cfg=cfg
+        if cfg.task not in ['protein','rna'] or cfg.n_classes != (20 if cfg.task=='protein' else 4):
+            raise ValueError('Paper heads have 20 protein or 4 RNA classes')
+        if cfg.n_layers < 1 or cfg.n_virtual < 0 or cfg.n_atom_types != len(ATOM_VOCAB) or cfg.n_edge_types != N_EDGE_TYPES:
+            raise ValueError('Invalid paper model configuration')
+        self.node_feat=NodeFeaturizer(cfg.n_atom_types,cfg.d_atom_emb,cfg.d_hidden,cfg.d_hidden)
+        self.edge_feat=EdgeFeaturizer(cfg.n_atom_types,cfg.d_atom_emb,cfg.d_hidden,cfg.d_hidden,cfg.n_rbf,cfg.max_seq_gap,
+                                     cfg.n_edge_types,cfg.d_edge_type_emb,use_exact_log=True,use_edge_type=True)
+        self.motif_layers=nn.ModuleList([DualQuaternionMessagePassing(cfg.d_hidden,cfg.motif_heads,cfg.motif_temperature,
+                                                                      cfg.dropout,cfg.motif_chunk_size) for _ in range(cfg.n_layers)])
+        self.layers=nn.ModuleList([BlockGATLayer(cfg.d_hidden,cfg.gat_heads,cfg.dropout) for _ in range(cfg.n_layers)])
+        if cfg.n_virtual:
+            self.virtual_nodes=nn.Embedding(cfg.n_virtual,cfg.d_hidden)
+            self.virtual_edges=nn.Embedding(2,cfg.d_hidden)
+        self.head=nn.Sequential(nn.LayerNorm(cfg.d_hidden),nn.Linear(cfg.d_hidden,cfg.d_hidden),nn.GELU(),nn.Linear(cfg.d_hidden,cfg.n_classes))
 
-        self.node_feat = NodeFeaturizer(
-            n_atom_types=cfg.n_atom_types,
-            d_atom_emb=cfg.d_atom_emb,
-            d_hidden=cfg.d_hidden,
-            d_out=cfg.d_hidden,
-        )
-        self.edge_feat = EdgeFeaturizer(
-            n_atom_types=cfg.n_atom_types,
-            d_atom_emb=cfg.d_atom_emb,
-            d_hidden=cfg.d_hidden,
-            d_out=cfg.d_hidden,
-            n_rbf=cfg.n_rbf,
-            max_seq_gap=cfg.max_seq_gap,
-            n_edge_types=cfg.n_edge_types,
-            d_edge_type_emb=cfg.d_edge_type_emb,
-            use_exact_log=cfg.use_exact_log,
-            use_rel_dq=cfg.use_rel_dq,
-            use_log=cfg.use_log,
-            use_atom_context=cfg.use_atom_context,
-            use_seq_feat=cfg.use_seq_feat,
-            use_edge_type=cfg.use_edge_type,
-        )
-
-        self.layers = nn.ModuleList([
-            BlockGATLayer(d_hidden=cfg.d_hidden,
-                          n_virtual_atoms=cfg.n_virtual_atoms,
-                          use_virtual_atoms=cfg.use_virtual_atoms,
-                          aggregate_edges_to_source=cfg.aggregate_edges_to_source,
-                          use_batch_gate=cfg.use_batch_gate,
-                          use_seq_attn_bias=cfg.use_seq_attn_bias,
-                          max_seq_gap=cfg.max_seq_gap,
-                          dropout=cfg.dropout)
-            for _ in range(cfg.n_layers)
-        ])
-
-        if cfg.use_virtual_blocks:
-            self.virt = VirtualBlocks(cfg.n_virtual, cfg.d_hidden)
-
-        if cfg.use_dqmp:
-            self.dqmp = DualQuaternionMessagePassing(
-                d_hidden=cfg.d_hidden,
-                top_k=cfg.dqmp_top_k,
-                dropout=cfg.dqmp_dropout,
-                feature_mode=cfg.dqmp_feature_mode,
-            )
-
-        if cfg.use_layer_aggregation:
-            self.layer_score = nn.Linear(cfg.d_hidden, 1)
-
-        if cfg.mask_rate > 0.0:
-            self.node_mask_token = nn.Parameter(torch.zeros(1, cfg.d_hidden))
-            self.edge_mask_token = nn.Parameter(torch.zeros(1, cfg.d_hidden))
-
-        if cfg.use_head_adapter:
-            adapter_hidden = cfg.head_adapter_hidden or cfg.d_hidden
-            self.head_adapter = nn.Sequential(
-                nn.LayerNorm(cfg.d_hidden),
-                nn.Linear(cfg.d_hidden, adapter_hidden),
-                nn.GELU(),
-                nn.Dropout(cfg.head_adapter_dropout),
-                nn.Linear(adapter_hidden, cfg.d_hidden),
-            )
-            nn.init.zeros_(self.head_adapter[-1].weight)
-            nn.init.zeros_(self.head_adapter[-1].bias)
-
-        self.head = nn.Sequential(
-            nn.LayerNorm(cfg.d_hidden),
-            nn.Linear(cfg.d_hidden, cfg.d_hidden),
-            nn.GELU(),
-            nn.Linear(cfg.d_hidden, cfg.n_classes),
-        )
-
-    # ------------------------------------------------------------------
-    def _apply_feature_mask(self,
-                            h: torch.Tensor,
-                            e: torch.Tensor,
-                            n_real: int,
-                            eligible_edge_mask: Optional[torch.Tensor] = None
-                            ) -> tuple[torch.Tensor, torch.Tensor]:
-        rate = self.cfg.mask_rate
-        if (not self.training or rate <= 0.0 or
-                not hasattr(self, "node_mask_token") or
-                not hasattr(self, "edge_mask_token")):
-            return h, e
-
-        if n_real > 0:
-            n_mask_nodes = int(n_real * rate)
-            if n_mask_nodes > 0:
-                h = h.clone()
-                node_idx = torch.randperm(n_real, device=h.device)[:n_mask_nodes]
-                h[node_idx] = self.node_mask_token
-
-        if eligible_edge_mask is None:
-            eligible_edge_mask = torch.ones(e.size(0), dtype=torch.bool, device=e.device)
-        eligible_edge_idx = eligible_edge_mask.nonzero(as_tuple=False).squeeze(-1)
-        n_mask_edges = int(eligible_edge_idx.numel() * rate)
-        if n_mask_edges > 0:
-            e = e.clone()
-            chosen = eligible_edge_idx[
-                torch.randperm(eligible_edge_idx.numel(), device=e.device)[:n_mask_edges]
-            ]
-            e[chosen] = self.edge_mask_token
-        return h, e
-
-    # ------------------------------------------------------------------
-    def forward(self,
-                qhat: torch.Tensor,         # (N, 8)  unit DQ per block
-                atoms_xyz: torch.Tensor,    # (N, A, 3)
-                atoms_type: torch.Tensor,   # (N, A) long
-                atom_mask: torch.Tensor,    # (N, A) bool
-                edge_index: torch.Tensor,   # (2, E) long
-                seq_pos: torch.Tensor,      # (N,) long
-                chain_id: torch.Tensor,     # (N,) long
-                batch: torch.Tensor,        # (N,) long, molecule id
-                edge_type: Optional[torch.Tensor] = None,  # (E,) long
-                return_features: bool = False,
-                ) -> torch.Tensor:
-        """
-        Returns per-block logits (N_real, n_classes).
-        """
-        cfg = self.cfg
-        N_real = qhat.size(0)
-        qhat_aug = qhat
-        batch_aug = batch
-        seq_pos_aug = seq_pos
-        chain_id_aug = chain_id
-        is_virtual_node = None
-        n_real_edges = edge_index.size(1)
-        if edge_type is None:
-            edge_type = torch.full((n_real_edges,), EDGE_TYPE_KNN,
-                                   dtype=torch.long, device=edge_index.device)
+    def forward(self,atoms_xyz,atoms_type,atom_mask,edge_index,seq_pos,chain_id,batch=None,edge_type=None,qhat=None,return_features=False):
+        n=len(atoms_xyz); device=atoms_xyz.device
+        expected=4 if self.cfg.task=='protein' else 7
+        if atoms_xyz.ndim!=3 or atoms_xyz.shape[1:]!=(expected,3) or not bool(atom_mask.all()) or not bool(torch.isfinite(atoms_xyz).all()):
+            raise ValueError('Serialize only complete, nondegenerate common-atom blocks with from_sample')
+        if not bool(frame_validity(atoms_xyz,self.cfg.task).all()):
+            raise ValueError('Degenerate local frames must be removed before model execution')
+        if edge_type is None or edge_type.shape!=(edge_index.shape[1],):
+            raise ValueError('Supply the spatial/sequence edge types from the paper graph adapter')
+        batch=torch.zeros(n,dtype=torch.long,device=device) if batch is None else batch
+        if bool((batch[edge_index[0]]!=batch[edge_index[1]]).any()):
+            raise ValueError('A real edge cannot connect different molecules')
+        if qhat is None:
+            frame=build_protein_frames if self.cfg.task=='protein' else build_rna_frames
+            qhat=frame(atoms_xyz.double().unsqueeze(0))[2].squeeze(0)
         else:
-            edge_type = edge_type.to(device=edge_index.device, dtype=torch.long)
-        edge_mask_eligible = None
-
-        # ---- initial features ---------------------------------------------
-        h = self.node_feat(qhat, atoms_xyz, atoms_type, atom_mask)
-
-        # ---- virtual blocks ----------------------------------------------
-        if cfg.use_virtual_blocks:
-            # build virtual blocks per molecule, then concat
-            h_virt_chunks, qhat_virt_chunks = [], []
-            batch_virt_chunks = []
-            n_mol = int(batch.max().item()) + 1
-            offset = N_real
-            virt_index_offsets = []
-            for g in range(n_mol):
-                mol_mask = (batch == g)
-                f_v=self.virt.index_emb(torch.arange(cfg.n_virtual,device=h.device))
-                q_v=qhat.new_zeros(cfg.n_virtual,8);q_v[:,0]=1
-                qhat_virt_chunks.append(q_v)
-                h_virt_chunks.append(f_v)
-                batch_virt_chunks.append(torch.full((cfg.n_virtual,), g,
-                                                    dtype=batch.dtype,
-                                                    device=batch.device))
-                virt_index_offsets.append(offset)
-                offset += cfg.n_virtual
-            h = torch.cat([h] + h_virt_chunks, dim=0)
-            qhat_aug = torch.cat([qhat] + qhat_virt_chunks, dim=0)
-            batch_aug = torch.cat([batch] + batch_virt_chunks, dim=0)
-
-            extras = []
-            for g, mol_off in enumerate(virt_index_offsets):
-                mol_nodes = (batch == g).nonzero(as_tuple=False).squeeze(-1)
-                virt_nodes = torch.arange(mol_off, mol_off + cfg.n_virtual,
-                                          device=h.device)
-                r = mol_nodes.repeat_interleave(cfg.n_virtual)
-                v = virt_nodes.repeat(mol_nodes.numel())
-                extras.append(torch.stack([r, v], 0))
-                extras.append(torch.stack([v, r], 0))
-            extra_edges = torch.cat(extras, dim=1)
-            edge_index_aug = torch.cat([edge_index, extra_edges], dim=1)
-            extra_edge_type = torch.full((extra_edges.size(1),), EDGE_TYPE_VIRTUAL,
-                                         dtype=edge_type.dtype, device=edge_type.device)
-            edge_type_aug = torch.cat([edge_type, extra_edge_type], dim=0)
-            total_virtual = offset - N_real
-            seq_pos_aug = torch.cat([
-                seq_pos,
-                seq_pos.new_zeros(total_virtual),
-            ], dim=0)
-            chain_id_aug = torch.cat([
-                chain_id,
-                chain_id.new_full((total_virtual,), -1),
-            ], dim=0)
-            is_virtual_node = torch.cat([
-                torch.zeros(N_real, dtype=torch.bool, device=qhat.device),
-                torch.ones(total_virtual, dtype=torch.bool, device=qhat.device),
-            ], dim=0)
-
-            if cfg.use_virtual_block_geom:
-                atoms_xyz_aug = torch.cat([
-                    atoms_xyz,
-                    atoms_xyz.new_zeros(total_virtual, atoms_xyz.size(1), atoms_xyz.size(2)),
-                ], dim=0)
-                atoms_type_aug = torch.cat([
-                    atoms_type,
-                    atoms_type.new_zeros(total_virtual, atoms_type.size(1)),
-                ], dim=0)
-                atom_mask_aug = torch.cat([
-                    atom_mask,
-                    atom_mask.new_zeros(total_virtual, atom_mask.size(1)),
-                ], dim=0)
-                e_aug = self.edge_feat(
-                    qhat_aug, edge_index_aug,
-                    atoms_xyz_aug, atoms_type_aug, atom_mask_aug,
-                    seq_pos_aug, chain_id_aug,
-                    edge_type=edge_type_aug,
-                    is_virtual_node=is_virtual_node,
-                )
-                if cfg.use_dqmp:
-                    e_aug = self.dqmp(e_aug, qhat_aug, edge_index_aug, is_virtual_node, node_attr=h, batch=batch_aug)
-                edge_mask_eligible = ~(
-                    is_virtual_node[edge_index_aug[0]] | is_virtual_node[edge_index_aug[1]]
-                )
+            qhat=qhat.double()
+        if qhat.shape!=(n,8) or not bool(torch.isfinite(qhat).all()) or bool((qhat[:,:4].norm(dim=-1)<=1e-12).any()):
+            raise ValueError('Every real block requires a finite valid unit-dual-quaternion pose')
+        qhat=dq_normalize(qhat)
+        geometry,reverse=prepare_motifs(qhat,edge_index)
+        h=self.node_feat(qhat,atoms_xyz,atoms_type,atom_mask)
+        e=self.edge_feat(qhat,edge_index,atoms_xyz,atoms_type,atom_mask,seq_pos,chain_id,edge_type=edge_type)
+        real_edge_count=len(e)
+        all_edges=edge_index
+        if self.cfg.n_virtual:
+            molecules=batch.unique();nv=self.cfg.n_virtual
+            h=torch.cat([h,self.virtual_nodes.weight.repeat(len(molecules),1)],0)
+            extra=[]
+            for i,molecule in enumerate(molecules):
+                ids=(batch==molecule).nonzero().flatten()
+                v=torch.arange(n+i*nv,n+(i+1)*nv,device=device)
+                real,virtual=ids.repeat_interleave(nv),v.repeat(len(ids))
+                extra.extend([torch.stack([real,virtual]),torch.stack([virtual,real])])
+            extra=torch.cat(extra,1)
+            # Edge constants distinguish real->virtual from virtual->real.
+            types=(extra[0]>=n).long()
+            all_edges=torch.cat([edge_index,extra],1)
+            e=torch.cat([e,self.virtual_edges(types)],0)
+        for motif_layer,blockgat in zip(self.motif_layers,self.layers):
+            def transition(nodes,edges,motif=motif_layer,gat=blockgat):
+                enhanced=motif(nodes[:n],edges[:real_edge_count],geometry,reverse)
+                edges=torch.cat([enhanced,edges[real_edge_count:]],0)
+                return gat(nodes,edges,all_edges)
+            if self.training and self.cfg.activation_checkpointing:
+                h,e=checkpoint(transition,h,e,use_reentrant=False)
             else:
-                e = self.edge_feat(qhat, edge_index, atoms_xyz, atoms_type,
-                                   atom_mask, seq_pos, chain_id,
-                                   edge_type=edge_type)
-                if cfg.use_dqmp:
-                    e = self.dqmp(e, qhat, edge_index, node_attr=h[:N_real], batch=batch)
-                pad_e = h.new_zeros(extra_edges.size(1), cfg.d_hidden)
-                e_aug = torch.cat([e, pad_e], dim=0)
-                edge_mask_eligible = torch.zeros(
-                    edge_index_aug.size(1), dtype=torch.bool, device=h.device
-                )
-                edge_mask_eligible[:n_real_edges] = True
-        else:
-            edge_index_aug = edge_index
-            edge_type_aug = edge_type
-            e_aug = self.edge_feat(qhat, edge_index, atoms_xyz, atoms_type,
-                                   atom_mask, seq_pos, chain_id,
-                                   edge_type=edge_type_aug)
-            if cfg.use_dqmp:
-                e_aug = self.dqmp(e_aug, qhat, edge_index_aug, node_attr=h, batch=batch)
-            edge_mask_eligible = torch.ones(
-                edge_index_aug.size(1), dtype=torch.bool, device=h.device
-            )
-
-        h, e_aug = self._apply_feature_mask(
-            h,
-            e_aug,
-            n_real=N_real,
-            eligible_edge_mask=edge_mask_eligible,
-        )
-
-        # ---- L layers of BlockGAT ----------------------------------------
-        layer_outputs = []
-        layer_seq_pos = seq_pos_aug if cfg.use_seq_attn_bias else None
-        layer_chain_id = chain_id_aug if cfg.use_seq_attn_bias else None
-        layer_virtual_mask = is_virtual_node
-        for layer in self.layers:
-            h, e_aug = layer(
-                h,
-                e_aug,
-                edge_index_aug,
-                qhat=qhat_aug if cfg.use_virtual_atoms else None,
-                batch_id=batch_aug if cfg.use_batch_gate else None,
-                seq_pos=layer_seq_pos,
-                chain_id=layer_chain_id,
-                is_virtual_node=layer_virtual_mask,
-            )
-            if cfg.use_layer_aggregation:
-                layer_outputs.append(h[:N_real])
-
-        # strip virtual blocks and predict
-        if cfg.use_layer_aggregation:
-            stacked = torch.stack(layer_outputs, dim=1)
-            raw_scores = self.layer_score(stacked)
-            if cfg.layer_aggregation_mode == "softmax":
-                scores = torch.softmax(raw_scores, dim=1)
-            elif cfg.layer_aggregation_mode == "sigmoid_sum":
-                scores = torch.sigmoid(raw_scores)
-            else:
-                raise ValueError(f"unknown layer_aggregation_mode: {cfg.layer_aggregation_mode}")
-            h_real = (stacked * scores).sum(dim=1)
-        else:
-            h_real = h[:N_real]
-        if hasattr(self, "head_adapter"):
-            h_real = h_real + self.head_adapter(h_real)
-        logits = self.head(h_real)
-        if return_features:
-            return logits, h_real
-        return logits
+                h,e=transition(h,e)
+        logits=self.head(h[:n])
+        return (logits,h[:n]) if return_features else logits
 
 
-# =============================================================================
-# Loss helpers
-# =============================================================================
-def inverse_folding_loss(logits: torch.Tensor,
-                         target: torch.Tensor,
-                         mask: Optional[torch.Tensor] = None,
-                         label_smoothing: float = 0.0,
-                         class_weights: Optional[torch.Tensor] = None,
-                         focal_gamma: float = 0.0) -> torch.Tensor:
-    """
-    Cross-entropy loss with optional class weights, focal modulation, and mask.
-    """
-    if class_weights is not None:
-        class_weights = class_weights.to(device=logits.device, dtype=logits.dtype)
-    loss = F.cross_entropy(logits, target, reduction='none',
-                           label_smoothing=label_smoothing,
-                           weight=class_weights)
-    if focal_gamma and focal_gamma > 0.0:
-        pt = F.softmax(logits, dim=-1).gather(-1, target.unsqueeze(-1)).squeeze(-1)
-        loss = loss * (1.0 - pt).clamp_min(1e-6).pow(focal_gamma)
-    if mask is not None:
-        mask = mask.float()
-        return (loss * mask).sum() / mask.sum().clamp_min(1.0)
-    return loss.mean()
+def inverse_folding_loss(logits,target,mask=None):
+    """Manuscript Eq. prediction_loss: CE averaged over valid real blocks."""
+    valid=target>=0 if mask is None else mask.bool()&(target>=0)
+    if not bool(valid.any()):
+        raise ValueError('No valid supervised real blocks')
+    return F.cross_entropy(logits[valid],target[valid],reduction='mean')
 
 
-def recovery(logits: torch.Tensor,
-             target: torch.Tensor,
-             mask: Optional[torch.Tensor] = None) -> torch.Tensor:
-    """Median-friendly per-call recovery (fraction of correct blocks)."""
-    pred = logits.argmax(dim=-1)
-    correct = (pred == target).float()
-    if mask is not None:
-        mask = mask.float()
-        return (correct * mask).sum() / mask.sum().clamp_min(1.0)
-    return correct.mean()
+def recovery(logits,target,mask=None):
+    valid=target>=0 if mask is None else mask.bool()&(target>=0)
+    if not bool(valid.any()):
+        raise ValueError('No valid supervised real blocks')
+    return (logits.argmax(-1)[valid]==target[valid]).to(logits.dtype).mean()

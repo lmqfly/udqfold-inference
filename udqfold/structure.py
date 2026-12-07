@@ -1,4 +1,4 @@
-"""Read the first PDB/mmCIF model into independent, sequence-free chain inputs.
+"""Read the first PDB/mmCIF model into joint, sequence-free chain inputs.
 
 Residue names are used only to identify polymer type; native sequence identities
 are never supplied to the network. Coordinates retain the training atom order.
@@ -21,7 +21,7 @@ from Bio.PDB.Polypeptide import is_aa
 
 
 PROTEIN_ATOMS = ("N", "CA", "C", "O")
-RNA_ATOMS = ("P", "O5'", "C5'", "C4'", "C3'", "O3'")
+RNA_ATOMS = ("P", "O5'", "C5'", "C4'", "C3'", "O3'", "C1'")
 _RNA_NAMES = {
     "A", "U", "G", "C", "I", "RA", "RU", "RG", "RC", "RI",
     "ADE", "URA", "URI", "GUA", "CYT", "PSU", "H2U", "5MU",
@@ -46,6 +46,7 @@ class ChainStructure:
     seq_pos: np.ndarray
     residue_ids: list[str]
     skipped_residues: list[dict]
+    segment_id: np.ndarray | None = None
 
     @property
     def mask(self) -> np.ndarray:
@@ -109,7 +110,7 @@ def read_structure(
     path: str | Path,
     task: str,
     chains: str | Iterable[str] | None = None,
-    skip_missing: bool = False,
+    skip_missing: bool = True,
 ) -> list[ChainStructure]:
     """Parse PDB/mmCIF and return one input for each requested polymer chain.
 
@@ -119,10 +120,10 @@ def read_structure(
     task: ``protein`` or ``rna``; DNA and opposite-polymer records are excluded.
     chains: Comma-separated chain IDs or an iterable; default is all compatible
         chains. Use ``_`` for an otherwise blank author chain ID.
-    skip_missing: Omit residues lacking any required, finite backbone atom.
-        The default raises an informative error instead of shortening output.
+    skip_missing: Omit incomplete or degenerate common-atom blocks (default).
+        False requests a strict error instead of filtering with residue mapping.
 
-    Chains are processed independently, without cross-chain interface edges.
+    Selected chains are combined by Predictor into one spatial interaction graph.
     PDB alternate atom locations use Biopython's selected highest occupancy.
     """
     if task not in {"protein", "rna"}:
@@ -163,6 +164,10 @@ def read_structure(
         chain = chain_map[chain_id]
         coords, positions, ids, skipped = [], [], [], []
         position = 0
+        segment = 0
+        segments = []
+        previous = None
+        pending_break = False
         seen_ids = set()
         for residue in chain:
             atoms = _atoms(residue)
@@ -174,20 +179,39 @@ def read_structure(
             seen_ids.add(rid)
             missing = [name for name in required if name not in atoms]
             invalid = [name for name in required if name in atoms and not np.isfinite(atoms[name].get_coord()).all()]
-            if missing or invalid:
+            degenerate = False
+            xyz = None
+            if not missing and not invalid:
+                xyz = np.stack([atoms[name].get_coord() for name in required]).astype(np.float64)
+                oi, ai, bi = (1, 0, 2) if task == 'protein' else (3, 0, 6)
+                a, b = xyz[ai] - xyz[oi], xyz[bi] - xyz[oi]
+                na, nb = np.linalg.norm(a), np.linalg.norm(b)
+                sine = np.linalg.norm(np.cross(a, b)) / max(na * nb, 1e-12)
+                degenerate = na <= 1e-6 or nb <= 1e-6 or sine <= 1e-6
+            if missing or invalid or degenerate:
                 issue = dict(residue_id=rid, residue_name=residue.get_resname().strip(),
-                             missing_atoms=missing, nonfinite_atoms=invalid)
+                             missing_atoms=missing, nonfinite_atoms=invalid, degenerate_frame=bool(degenerate))
                 skipped.append(issue)
                 incomplete.append((chain_id, issue))
                 position += 1
+                pending_break = True
                 continue
-            coords.append(np.stack([atoms[name].get_coord() for name in required]))
+            # Author numbering detects absent records without encoding numbering
+            # itself as a neural feature. Explicitly removed blocks also break segments.
+            number, insertion = int(residue.id[1]), str(residue.id[2]).strip()
+            contiguous = previous is None or number == previous[0] + 1 or (number == previous[0] and insertion != previous[1])
+            if coords and (pending_break or not contiguous):
+                segment += 1
+            segments.append(segment)
+            previous, pending_break = (number, insertion), False
+            coords.append(xyz)
             positions.append(position)
             ids.append(rid)
             position += 1
         if coords:
-            results.append(ChainStructure(chain_id=chain_id, coords=np.asarray(coords, dtype=np.float32),
-                seq_pos=np.asarray(positions, dtype=np.int64), residue_ids=ids, skipped_residues=skipped))
+            results.append(ChainStructure(chain_id=chain_id, coords=np.asarray(coords, dtype=np.float64),
+                seq_pos=np.asarray(positions, dtype=np.int64), residue_ids=ids, skipped_residues=skipped,
+                segment_id=np.asarray(segments, dtype=np.int64)))
         elif skip_missing and skipped and selection is None:
             warnings.warn(
                 f"Skipping chain {chain_id!r}: all {len(skipped)} {task} residues lack complete finite backbone atoms.",
@@ -204,9 +228,11 @@ def read_structure(
                 details.append("missing " + ",".join(issue["missing_atoms"]))
             if issue["nonfinite_atoms"]:
                 details.append("nonfinite " + ",".join(issue["nonfinite_atoms"]))
+            if issue.get('degenerate_frame'):
+                details.append('degenerate local frame')
             examples.append(f"{chain_id}:{issue['residue_id']} ({'; '.join(details)})")
         raise ValueError(f"{len(incomplete)} incomplete {task} residue(s): {'; '.join(examples)}. "
-                         "Provide complete backbone coordinates or use --skip-missing to explicitly omit these residues.")
+                         "Provide complete backbone coordinates or omit --strict-structure to filter these residues.")
     if not results:
         raise ValueError(f"No complete {task} residues remain in the selected structure chains.")
     if selection is not None:

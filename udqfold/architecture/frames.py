@@ -12,16 +12,15 @@ Protein frame:
     e2 = cross(e3, e1)                            # right-handed
     R  = [e1, e2, e3]
 
-RNA frame (ProteinInvBench / RDesign release, maps protein N-CA-C):
-    t  = O5'   (protein CA)
-    e1 = (P  - O5') normalized   (protein N)
-    e3 = cross(e1, C5' - O5') normalized   (protein C)
+RNA frame (manuscript seven-slot representation):
+    t  = C4'
+    e1 = (P - C4') normalized
+    e3 = cross(e1, C1' - C4') normalized
     e2 = cross(e3, e1)
     R  = [e1, e2, e3]
 
-All functions are batched and tolerate missing atoms (NaN coords), in which
-case the frame falls back to identity.  Missing-atom masks are returned so
-the caller can mask out affected blocks / edges downstream.
+Inputs must already contain complete, nondegenerate blocks. Filtering occurs
+before graph construction; these functions never invent fallback poses.
 """
 from __future__ import annotations
 import torch
@@ -53,6 +52,12 @@ def build_frame_from_three_points(p_origin: torch.Tensor,
     valid = (torch.isfinite(p_origin).all(dim=-1)
              & torch.isfinite(p_axis1).all(dim=-1)
              & torch.isfinite(p_axis2).all(dim=-1))
+    a,b=p_axis1-p_origin,p_axis2-p_origin
+    na,nb=a.norm(dim=-1),b.norm(dim=-1)
+    sine=torch.cross(a,b,dim=-1).norm(dim=-1)/(na*nb).clamp_min(1e-12)
+    valid=valid&(na>1e-6)&(nb>1e-6)&(sine>1e-6)
+    if not bool(valid.all()):
+        raise ValueError('Remove incomplete or degenerate common-atom frames before construction')
     p_origin_safe = torch.nan_to_num(p_origin)
     p_axis1_safe = torch.nan_to_num(p_axis1)
     p_axis2_safe = torch.nan_to_num(p_axis2)
@@ -83,6 +88,8 @@ def build_protein_frames(X: torch.Tensor,
         t   : (B, L, 3)
         qhat: (B, L, 8) unit dual quaternion
     """
+    if X.shape[-2] != 4:
+        raise ValueError('Protein frames require four common atom slots')
     idx = {a: i for i, a in enumerate(atom_order)}
     N = X[..., idx["N"], :]
     CA = X[..., idx["CA"], :]
@@ -93,12 +100,11 @@ def build_protein_frames(X: torch.Tensor,
 
 
 def build_rna_frames(X: torch.Tensor,
-                     atom_order=("P", "O5'", "C5'", "C4'", "C3'", "O3'")):
+                     atom_order=("P", "O5'", "C5'", "C4'", "C3'", "O3'", "C1'")):
     """
     Build per-nucleotide local frames for RNA.
 
-    Matches A4Bio ProteinInvBench: reuse the protein frame constructor on
-    (P, O5', C5') mapped to (N, CA, C), i.e. origin O5', axes P and C5'.
+    Manuscript local frame: origin C4', first-axis P, plane-defining C1'.
 
     Args:
         X          : (B, L, A, 3) backbone atom coords.
@@ -107,9 +113,11 @@ def build_rna_frames(X: torch.Tensor,
         R, t, qhat as above.
     """
     idx = {a: i for i, a in enumerate(atom_order)}
-    O5 = X[..., idx["O5'"], :]
+    if X.shape[-2] != 7:
+        raise ValueError("Paper RNA frames require seven real atom slots including C1'")
+    C4 = X[..., idx["C4'"], :]
     P = X[..., idx["P"], :]
-    C5 = X[..., idx["C5'"], :]
-    R, t = build_frame_from_three_points(O5, P, C5)
+    C1 = X[..., idx["C1'"], :]
+    R, t = build_frame_from_three_points(C4, P, C1)
     qhat = dq_normalize(dq_from_Rt(R, t))
     return R, t, qhat

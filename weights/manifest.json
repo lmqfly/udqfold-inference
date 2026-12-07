@@ -1,80 +1,8 @@
 {
-  "format_version": 2,
-  "architecture": "pi_udqmp_v2",
+  "format_version": 3,
+  "architecture": "paper_aligned_v3",
   "tasks": {
-    "protein": {
-      "members": [
-        {
-          "seed": 43,
-          "file": "protein_s43.pt",
-          "sha256": "bcaeb2d7c0755f55ded1970b9253fefd09ad542f1f6b295ea089f89843679067"
-        },
-        {
-          "seed": 44,
-          "file": "protein_s44.pt",
-          "sha256": "4db27ee1f96beda21561b1375411665d6a7d86e80b35476f87addcd0878ce6b8"
-        },
-        {
-          "seed": 45,
-          "file": "protein_s45.pt",
-          "sha256": "becdeb9aa6efcb1bf34324a2ff49f0b4776a048845fc095d15b5da40c0a695f7"
-        }
-      ],
-      "ensemble": "mean_logits",
-      "knn": 30,
-      "self_loops": false,
-      "classes": [
-        0,
-        1,
-        2,
-        3,
-        4,
-        5,
-        6,
-        7,
-        8,
-        9,
-        10,
-        11,
-        12,
-        13,
-        14,
-        15,
-        16,
-        17,
-        18,
-        19
-      ],
-      "alphabet": "ACDEFGHIKLMNPQRSTVWY"
-    },
-    "rna": {
-      "members": [
-        {
-          "seed": 6,
-          "file": "rna_s6.pt",
-          "sha256": "65a42ba84b0eab9e70579de4955fc8b66f4c3de222ef851d62347408b602108a"
-        },
-        {
-          "seed": 7,
-          "file": "rna_s7.pt",
-          "sha256": "ac29ec90237a3613f740fa4d4635963377bbc4641bbe00ef45b208d5779ab6ed"
-        },
-        {
-          "seed": 8,
-          "file": "rna_s8.pt",
-          "sha256": "fd32761cae2d7c109af0fed9ca80404266e33cd7675e6be139ed4a714b716589"
-        }
-      ],
-      "ensemble": "mean_logits",
-      "knn": 29,
-      "self_loops": true,
-      "classes": [
-        20,
-        21,
-        22,
-        23
-      ],
-      "alphabet": "AUGC"
-    }
+    "protein": {"members": [], "ensemble": "mean_logits", "knn": 30, "classes": [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19], "alphabet": "ACDEFGHIKLMNPQRSTVWY"},
+    "rna": {"members": [], "ensemble": "mean_logits", "knn": 29, "classes": [0,1,2,3], "alphabet": "AUGC"}
   }
 }

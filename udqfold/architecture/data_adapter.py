@@ -1,309 +1,138 @@
-"""
-data_adapter.py
----------------
-Turn a raw data dictionary (CATH4.3 for proteins, RDesign for RNA, or a
-general atom-level dict) into the flat, concatenated batch expected by
-DQUniIFModule.
-
-It does three things:
-    1. Build the atom-type tensor and mask.
-    2. Build the kNN edge_index from block origins.
-    3. Encode the target sequence as integer ids.
-
-Two vocabularies are provided:
-    AA_VOCAB  : 20-letter protein alphabet (single-letter codes, in ACDEF... order)
-    RNA_VOCAB : ProteinInvBench-compatible RNA labels (20 + A, U, G, C)
-
-and one atom-type vocab covering both backbones::
-
-    ATOM_VOCAB = {pad=0, N=1, CA=2, C=3, O=4,
-                  P=5, O5'=6, C5'=7, C4'=8, C3'=9, O3'=10}
-
-Feel free to extend it.  The n_atom_types passed to DQUniIFConfig must match
-len(ATOM_VOCAB).
-"""
+"""Common-atom serialization and the manuscript's bidirectional block graph."""
 from __future__ import annotations
-from typing import Dict, List, Optional, Tuple, Any
 import numpy as np
 import torch
-AA_VOCAB = {aa: i for i, aa in enumerate('ACDEFGHIKLMNPQRSTVWY')}
-INV_AA_VOCAB = {i: aa for aa, i in AA_VOCAB.items()}
-RNA_ALPHABET = 'AUGC'
-RNA_LABEL_OFFSET = 20
-RNA_N_CLASSES = 33
-RNA_VOCAB = {nt: RNA_LABEL_OFFSET + i for i, nt in enumerate(RNA_ALPHABET)}
-INV_RNA_VOCAB = {i: nt for nt, i in RNA_VOCAB.items()}
-ATOM_VOCAB = {'<PAD>': 0, 'N': 1, 'CA': 2, 'C': 3, 'O': 4, 'P': 5, "O5'": 6, "C5'": 7, "C4'": 8, "C3'": 9, "O3'": 10}
-EDGE_TYPE_KNN = 0
-EDGE_TYPE_SELF = 1
-EDGE_TYPE_SEQ = 2
-EDGE_TYPE_VIRTUAL = 3
-N_EDGE_TYPES = 4
-DEFAULT_ADD_SELF_LOOPS = False
-DEFAULT_SEQ_LOCAL_RADIUS = 2
+
 PROTEIN_ATOMS = ('N', 'CA', 'C', 'O')
-RNA_ATOMS = ('P', "O5'", "C5'", "C4'", "C3'", "O3'")
-RNA_KNN_ORIGIN = "O5'"
+RNA_ATOMS = ('P', "O5'", "C5'", "C4'", "C3'", "O3'", "C1'")
+ATOM_VOCAB = {name: i + 1 for i, name in enumerate(PROTEIN_ATOMS + RNA_ATOMS)}
+ATOM_VOCAB['<PAD>'] = 0
+AA_ALPHABET, RNA_ALPHABET = 'ACDEFGHIKLMNPQRSTVWY', 'AUGC'
+EDGE_TYPE_KNN, EDGE_TYPE_SEQ, EDGE_TYPE_BOTH = 0, 1, 2
+EDGE_TYPE_VIRTUAL_OUT, EDGE_TYPE_VIRTUAL_IN = 3, 4
+EDGE_TYPE_SELF = 5
+N_EDGE_TYPES = 6
 
-def rna_residue_valid_mask(coords) -> 'np.ndarray | torch.Tensor':
-    """True when all six RDesign backbone atoms are finite."""
-    if isinstance(coords, np.ndarray):
-        return np.isfinite(coords).all(axis=(1, 2))
-    return torch.isfinite(coords).all(dim=-1).all(dim=-1)
 
-def encode_sequence(seq: str, mol_type: str) -> torch.Tensor:
-    """Encode a sequence string as a LongTensor of class indices."""
-    vocab = AA_VOCAB if mol_type == 'protein' else RNA_VOCAB
-    return torch.tensor([vocab.get(ch, 0) for ch in seq], dtype=torch.long)
+def frame_validity(coords, task, axis_eps=1e-6, sine_eps=1e-6):
+    """Rigid-motion-invariant nondegeneracy predicate, independent of labels."""
+    origin, first, plane = (1, 0, 2) if task == 'protein' else (3, 0, 6)
+    finite = torch.isfinite(coords).all(dim=-1).all(dim=-1)
+    x = torch.nan_to_num(coords.double())
+    a, b = x[:, first] - x[:, origin], x[:, plane] - x[:, origin]
+    na, nb = a.norm(dim=-1), b.norm(dim=-1)
+    sine = torch.cross(a, b, dim=-1).norm(dim=-1) / (na * nb).clamp_min(axis_eps ** 2)
+    return finite & (na > axis_eps) & (nb > axis_eps) & (sine > sine_eps)
 
-def sequence_known_mask(seq: str, mol_type: str) -> torch.Tensor:
-    """True for supervised letters present in the task vocabulary."""
-    vocab = AA_VOCAB if mol_type == 'protein' else RNA_VOCAB
-    return torch.tensor([ch in vocab for ch in seq], dtype=torch.bool)
 
-def atom_ids_for(mol_type: str, atom_names: Tuple[str, ...]) -> torch.Tensor:
-    """Look up per-atom ids via ATOM_VOCAB.  Unknown names get 0 (pad)."""
-    return torch.tensor([ATOM_VOCAB.get(n, 0) for n in atom_names], dtype=torch.long)
+def build_block_edges(origins, seq_pos, chain_id, batch=None, segment_id=None, k=30, add_self_loops=False):
+    """Symmetric spatial kNN (all cutoff ties) plus consecutive sequence edges.
 
-def knn_edge_index(origins: torch.Tensor, k: int=30, exclude_self: bool=True) -> torch.Tensor:
+    Spatial edges can cross chains, never molecules. Sequential edges require
+    equal chain/segment IDs and consecutive sequence positions. Overlaps get a
+    combined edge type, not duplicate messages.
     """
-    Build a directed kNN graph from block origins.
+    if k < 1:
+        raise ValueError('The spatial neighbor count must be positive')
+    n = len(origins)
+    batch = torch.zeros(n, dtype=torch.long, device=origins.device) if batch is None else batch
+    segment_id = torch.zeros_like(chain_id) if segment_id is None else segment_id
+    pairs, flags = [], []
+    for molecule in batch.unique():
+        ids = (batch == molecule).nonzero().flatten()
+        if len(ids) < 2:
+            continue
+        distance = torch.cdist(origins[ids].double(), origins[ids].double())
+        distance.fill_diagonal_(torch.inf)
+        cutoff = distance.kthvalue(min(k, len(ids) - 1), dim=1).values
+        near = distance <= cutoff[:, None] + 1e-10 * cutoff[:, None].abs().clamp_min(1)
+        near.fill_diagonal_(False)
+        near = near | near.T
+        s, t = near.nonzero(as_tuple=True)
+        pairs.append(torch.stack([ids[s], ids[t]])); flags.append(torch.ones(len(s), device=ids.device, dtype=torch.long))
+        local = ((seq_pos[ids, None] - seq_pos[ids][None, :]).abs() == 1)
+        local &= chain_id[ids, None] == chain_id[ids][None, :]
+        local &= segment_id[ids, None] == segment_id[ids][None, :]
+        s, t = local.nonzero(as_tuple=True)
+        pairs.append(torch.stack([ids[s], ids[t]])); flags.append(torch.full((len(s),), 2, device=ids.device, dtype=torch.long))
+    if add_self_loops and n:
+        ids=torch.arange(n,device=origins.device)
+        pairs.append(torch.stack([ids,ids]));flags.append(torch.full((n,),4,device=ids.device,dtype=torch.long))
+    if not pairs:
+        return torch.empty(2, 0, dtype=torch.long, device=origins.device), torch.empty(0, dtype=torch.long, device=origins.device)
+    edges, bits = torch.cat(pairs, 1), torch.cat(flags)
+    keys, inverse = torch.unique(edges[0] * n + edges[1], sorted=True, return_inverse=True)
+    spatial = torch.zeros(len(keys), device=edges.device, dtype=torch.long)
+    sequential = torch.zeros_like(spatial)
+    self_loop = torch.zeros_like(spatial)
+    spatial.scatter_reduce_(0, inverse, bits & 1, reduce='amax', include_self=True)
+    sequential.scatter_reduce_(0, inverse, (bits & 2) // 2, reduce='amax', include_self=True)
+    self_loop.scatter_reduce_(0, inverse, (bits & 4) // 4, reduce='amax', include_self=True)
+    types = torch.where(spatial.bool(), torch.where(sequential.bool(), EDGE_TYPE_BOTH, EDGE_TYPE_KNN), EDGE_TYPE_SEQ)
+    types=torch.where(self_loop.bool(),EDGE_TYPE_SELF,types)
+    return torch.stack([keys // n, keys % n]), types
 
-    Args:
-        origins : (N, 3)
-        k       : neighbours per node
-    Returns:
-        edge_index : (2, E=N*k)
-    """
-    N = origins.size(0)
-    d = torch.cdist(origins, origins)
-    if exclude_self:
-        d.fill_diagonal_(float('inf'))
-    k_ = min(k, max(1, N - 1))
-    _, nn_idx = d.topk(k_, dim=-1, largest=False)
-    src = torch.arange(N, device=origins.device).repeat_interleave(k_)
-    dst = nn_idx.reshape(-1)
-    return torch.stack([src, dst], dim=0)
 
-def edge_cache_key(k: int, add_self_loops: bool=DEFAULT_ADD_SELF_LOOPS, seq_local_radius: int=DEFAULT_SEQ_LOCAL_RADIUS) -> str:
-    return f'edge_index_k{k}_self{int(add_self_loops)}_seq{max(0, seq_local_radius)}'
+def from_sample(sample, task, k=None):
+    if task not in ('protein', 'rna'):
+        raise ValueError('Expected protein or rna')
+    atoms = PROTEIN_ATOMS if task == 'protein' else RNA_ATOMS
+    coords = torch.as_tensor(np.asarray(sample['coords']), dtype=torch.float64)
+    if coords.ndim != 3 or tuple(coords.shape[1:]) != (len(atoms), 3):
+        raise ValueError(f'{task} requires coordinates [N,{len(atoms)},3] in order {atoms}; supply real measured atoms')
+    n = len(coords)
+    def vector(key, default):
+        result = torch.as_tensor(sample.get(key, default), dtype=torch.long)
+        if result.shape != (n,):
+            raise ValueError(f'{key} must contain one value per input block')
+        return result
+    pos = vector('seq_pos', torch.arange(n))
+    chain = vector('chain_id', sample.get('chain', torch.zeros(n)))
+    batch = vector('batch', torch.zeros(n))
+    segment = vector('segment_id', torch.zeros(n))
+    keep = frame_validity(coords, task).nonzero().flatten()
+    if not len(keep):
+        raise ValueError('No complete, nondegenerate common-atom blocks remain')
+    coords, pos, chain, batch, segment = (v[keep] for v in (coords, pos, chain, batch, segment))
+    origin = 1 if task == 'protein' else 3
+    edges, edge_type = build_block_edges(coords[:, origin], pos, chain, batch, segment, k or (30 if task == 'protein' else 29),add_self_loops=task=='rna')
+    graph = dict(coords=coords, atom_types=torch.tensor([ATOM_VOCAB[a] for a in atoms]).expand(len(keep), -1).clone(),
+                 atom_mask=torch.ones(len(keep), len(atoms), dtype=torch.bool), edge_index=edges, edge_type=edge_type,
+                 seq_pos=pos, chain_id=chain, batch=batch, input_index=keep)
+    if 'seq' in sample:
+        seq = sample['seq']
+        if len(seq) != n:
+            raise ValueError('Sequence targets and coordinates must have equal lengths')
+        alphabet = AA_ALPHABET if task == 'protein' else RNA_ALPHABET
+        target = torch.tensor([alphabet.find(str(c)) for c in seq], dtype=torch.long)[keep]
+        graph.update(target=target, target_mask=target >= 0)
+    return graph
 
-def edge_type_cache_key(k: int, add_self_loops: bool=DEFAULT_ADD_SELF_LOOPS, seq_local_radius: int=DEFAULT_SEQ_LOCAL_RADIUS) -> str:
-    return edge_cache_key(k, add_self_loops=add_self_loops, seq_local_radius=seq_local_radius).replace('edge_index', 'edge_type')
 
-def _self_loop_edge_index(num_nodes: int, device: torch.device) -> torch.Tensor:
-    idx = torch.arange(num_nodes, device=device, dtype=torch.long)
-    return torch.stack([idx, idx], dim=0)
+def from_cath_sample(sample, k=30, **kwargs):
+    if kwargs:
+        raise ValueError('Paper graph construction has no legacy self-loop or sequence-radius switches')
+    return from_sample(sample, 'protein', k)
 
-def _sequence_local_edge_index(seq_pos: torch.Tensor, chain_id: torch.Tensor, radius: int) -> torch.Tensor:
-    if radius <= 0 or seq_pos.numel() == 0:
-        return seq_pos.new_zeros((2, 0))
-    seq_delta = (seq_pos[:, None] - seq_pos[None, :]).abs()
-    same_chain = chain_id[:, None] == chain_id[None, :]
-    local_mask = same_chain & (seq_delta > 0) & (seq_delta <= radius)
-    src, dst = local_mask.nonzero(as_tuple=True)
-    if src.numel() == 0:
-        return seq_pos.new_zeros((2, 0))
-    return torch.stack([src, dst], dim=0)
 
-def _merge_edge_sets(num_nodes: int, *edge_sets: torch.Tensor) -> torch.Tensor:
-    edge_index, _ = _merge_typed_edge_sets(num_nodes, *((edges, EDGE_TYPE_KNN) for edges in edge_sets))
-    return edge_index
+def from_rna_sample(sample, k=29, **kwargs):
+    if kwargs:
+        raise ValueError('Paper graph construction has no legacy self-loop or sequence-radius switches')
+    return from_sample(sample, 'rna', k)
 
-def _merge_typed_edge_sets(num_nodes: int, *edge_sets: tuple[torch.Tensor, Any]) -> tuple[torch.Tensor, torch.Tensor]:
-    non_empty = [(edges, edge_type) for edges, edge_type in edge_sets if edges.numel() > 0]
-    if not non_empty:
-        return (torch.zeros((2, 0), dtype=torch.long), torch.zeros(0, dtype=torch.long))
-    merged_edges = torch.cat([edges for edges, _ in non_empty], dim=1)
-    type_chunks = []
-    for edges, edge_type in non_empty:
-        if torch.is_tensor(edge_type):
-            type_chunks.append(edge_type.to(device=edges.device, dtype=torch.long))
-        else:
-            type_chunks.append(torch.full((edges.size(1),), int(edge_type), device=edges.device, dtype=torch.long))
-    merged_types = torch.cat(type_chunks, dim=0)
-    if num_nodes <= 0:
-        return (merged_edges, merged_types)
-    edge_ids = merged_edges[0] * max(1, num_nodes) + merged_edges[1]
-    uniq, inverse = torch.unique(edge_ids, sorted=True, return_inverse=True)
-    edge_type = torch.zeros(uniq.size(0), dtype=torch.long, device=merged_edges.device)
-    for type_value in range(N_EDGE_TYPES):
-        present = torch.zeros_like(edge_type, dtype=torch.bool)
-        present.scatter_(0, inverse[merged_types == type_value], True)
-        edge_type = torch.where(present, torch.full_like(edge_type, type_value), edge_type)
-    src = torch.div(uniq, max(1, num_nodes), rounding_mode='floor')
-    dst = uniq % max(1, num_nodes)
-    return (torch.stack([src, dst], dim=0), edge_type)
 
-def build_block_edges(origins: torch.Tensor, seq_pos: torch.Tensor, chain_id: torch.Tensor, k: int=30, add_self_loops: bool=DEFAULT_ADD_SELF_LOOPS, seq_local_radius: int=DEFAULT_SEQ_LOCAL_RADIUS) -> tuple[torch.Tensor, torch.Tensor]:
-    num_nodes = origins.size(0)
-    typed_edges = [(knn_edge_index(origins, k=k, exclude_self=True), EDGE_TYPE_KNN)]
-    if add_self_loops:
-        typed_edges.append((_self_loop_edge_index(num_nodes, origins.device), EDGE_TYPE_SELF))
-    if seq_local_radius > 0:
-        typed_edges.append((_sequence_local_edge_index(seq_pos, chain_id, seq_local_radius), EDGE_TYPE_SEQ))
-    return _merge_typed_edge_sets(num_nodes, *typed_edges)
-
-def build_block_edge_index(origins: torch.Tensor, seq_pos: torch.Tensor, chain_id: torch.Tensor, k: int=30, add_self_loops: bool=DEFAULT_ADD_SELF_LOOPS, seq_local_radius: int=DEFAULT_SEQ_LOCAL_RADIUS) -> torch.Tensor:
-    edge_index, _ = build_block_edges(origins, seq_pos, chain_id, k=k, add_self_loops=add_self_loops, seq_local_radius=seq_local_radius)
-    return edge_index
-
-def _maybe_cached_edges(sample: Dict[str, Any], k: int, add_self_loops: bool, seq_local_radius: int) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
-    key = edge_cache_key(k, add_self_loops=add_self_loops, seq_local_radius=seq_local_radius)
-    type_key = edge_type_cache_key(k, add_self_loops=add_self_loops, seq_local_radius=seq_local_radius)
-    cached_index = sample.get(key)
-    cached_type = sample.get(type_key)
-    if cached_index is None and (not add_self_loops) and (seq_local_radius <= 0):
-        cached_index = sample.get(f'edge_index_k{k}')
-        cached_type = None
-    if cached_index is None:
-        return None
-    cached_index = torch.as_tensor(cached_index, dtype=torch.long)
-    if cached_type is None:
-        if add_self_loops or seq_local_radius > 0:
-            return None
-        cached_type = torch.full((cached_index.size(1),), EDGE_TYPE_KNN, dtype=torch.long)
-    else:
-        cached_type = torch.as_tensor(cached_type, dtype=torch.long)
-    return (cached_index, cached_type)
-
-def from_cath_sample(sample: Dict[str, Any], k: int=30, add_self_loops: bool=DEFAULT_ADD_SELF_LOOPS, seq_local_radius: int=DEFAULT_SEQ_LOCAL_RADIUS) -> Dict[str, Any]:
-    """
-    Convert one CATH4.3-style sample::
-
-        sample = {
-            "coords": ndarray/tensor (L, 4, 3)   # N, CA, C, O
-            "seq":    str                         # length L, 1-letter AA
-            "mask":   bool (L,)                   # resolved residues
-            "chain":  optional (L,) int           # default zeros
-        }
-
-    into the flat batch schema (still for a single molecule; stack externally).
-    """
-    coords = torch.as_tensor(sample['coords'], dtype=torch.float32)
-    if coords.dim() == 4:
-        coords = coords.squeeze(0)
-    L, A, _ = coords.shape
-    assert A == 4, f'expected 4 protein backbone atoms, got {A}'
-    mask = torch.as_tensor(sample.get('mask', torch.ones(L)), dtype=torch.bool)
-    seq_pos_full = torch.as_tensor(sample.get('seq_pos', torch.arange(L)), dtype=torch.long)
-    chain_full = torch.as_tensor(sample.get('chain', sample.get('chain_id', torch.zeros(L))), dtype=torch.long)
-    assert seq_pos_full.numel() == L, 'seq_pos must have the same length as coords'
-    assert chain_full.numel() == L, 'chain must have the same length as coords'
-    finite_residue = torch.isfinite(coords).all(dim=-1).all(dim=-1)
-    keep = mask & finite_residue
-    if not bool(keep.any()):
-        raise ValueError('protein sample has no valid residues after filtering')
-    coords = coords[keep]
-    seq = sample['seq']
-    target = encode_sequence(seq, 'protein')[keep]
-    target_mask = sequence_known_mask(seq, 'protein')[keep]
-    atom_types = atom_ids_for('protein', PROTEIN_ATOMS).unsqueeze(0).expand(coords.size(0), A)
-    atom_mask = torch.isfinite(coords).all(dim=-1)
-    cached_edges = _maybe_cached_edges(sample, k, add_self_loops=add_self_loops, seq_local_radius=seq_local_radius)
-    if cached_edges is not None and bool(keep.all()):
-        edge_index, edge_type = cached_edges
-    else:
-        origins = coords[:, PROTEIN_ATOMS.index('CA'), :]
-        edge_index, edge_type = build_block_edges(origins, seq_pos_full[keep], chain_full[keep], k=k, add_self_loops=add_self_loops, seq_local_radius=seq_local_radius)
-    qhat = sample.get('qhat')
-    if qhat is not None:
-        qhat = torch.as_tensor(qhat, dtype=torch.float32)
-        qhat = qhat[keep]
-    seq_pos = seq_pos_full[keep]
-    chain_id = chain_full[keep]
-    batch = torch.zeros(coords.size(0), dtype=torch.long)
-    out = {'coords': coords, 'atom_types': atom_types, 'atom_mask': atom_mask, 'target': target, 'target_mask': target_mask, 'edge_index': edge_index, 'edge_type': edge_type, 'seq_pos': seq_pos, 'chain_id': chain_id, 'batch': batch, 'mol_type': 'protein'}
-    if qhat is not None:
-        out['qhat'] = qhat
-    return out
-
-def from_rna_sample(sample: Dict[str, Any], k: int=30, add_self_loops: bool=DEFAULT_ADD_SELF_LOOPS, seq_local_radius: int=DEFAULT_SEQ_LOCAL_RADIUS) -> Dict[str, Any]:
-    """
-    Convert one RDesign-style sample.
-
-        sample = {
-            "coords": (L, 6, 3)    # atoms in order of RNA_ATOMS
-            "seq":    str          # A/U/G/C
-            "mask":   (L,) bool
-        }
-    """
-    coords = torch.as_tensor(sample['coords'], dtype=torch.float32)
-    if coords.dim() == 4:
-        coords = coords.squeeze(0)
-    L, A, _ = coords.shape
-    assert A == len(RNA_ATOMS), f'expected {len(RNA_ATOMS)} RNA atoms, got {A}'
-    mask = torch.as_tensor(sample.get('mask', torch.ones(L)), dtype=torch.bool)
-    seq_pos_full = torch.as_tensor(sample.get('seq_pos', torch.arange(L)), dtype=torch.long)
-    chain_full = torch.as_tensor(sample.get('chain', sample.get('chain_id', torch.zeros(L))), dtype=torch.long)
-    assert seq_pos_full.numel() == L, 'seq_pos must have the same length as coords'
-    assert chain_full.numel() == L, 'chain must have the same length as coords'
-    finite_residue = rna_residue_valid_mask(coords)
-    keep = mask & finite_residue
-    if not bool(keep.any()):
-        raise ValueError('rna sample has no valid residues after filtering')
-    coords = coords[keep]
-    seq = sample['seq']
-    target = encode_sequence(seq, 'rna')[keep]
-    target_mask = sequence_known_mask(seq, 'rna')[keep]
-    atom_types = atom_ids_for('rna', RNA_ATOMS).unsqueeze(0).expand(coords.size(0), A)
-    atom_mask = torch.isfinite(coords).all(dim=-1)
-    cached_edges = _maybe_cached_edges(sample, k, add_self_loops=add_self_loops, seq_local_radius=seq_local_radius)
-    if cached_edges is not None and bool(keep.all()):
-        edge_index, edge_type = cached_edges
-    else:
-        origins = coords[:, RNA_ATOMS.index(RNA_KNN_ORIGIN), :]
-        edge_index, edge_type = build_block_edges(origins, seq_pos_full[keep], chain_full[keep], k=k, add_self_loops=add_self_loops, seq_local_radius=seq_local_radius)
-    qhat = sample.get('qhat')
-    if qhat is not None:
-        qhat = torch.as_tensor(qhat, dtype=torch.float32)
-        qhat = qhat[keep]
-    seq_pos = seq_pos_full[keep]
-    chain_id = chain_full[keep]
-    batch = torch.zeros(coords.size(0), dtype=torch.long)
-    out = {'coords': coords, 'atom_types': atom_types, 'atom_mask': atom_mask, 'target': target, 'target_mask': target_mask, 'edge_index': edge_index, 'edge_type': edge_type, 'seq_pos': seq_pos, 'chain_id': chain_id, 'batch': batch, 'mol_type': 'rna'}
-    if qhat is not None:
-        out['qhat'] = qhat
-    return out
-
-def collate(samples: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """
-    Concatenate per-sample dicts into one flat batch, fixing up batch ids and
-    edge-index offsets.  All samples in a collated batch must share mol_type.
-    """
-    mol_type = samples[0]['mol_type']
-    assert all((s['mol_type'] == mol_type for s in samples)), 'mixed mol_type in one batch is not supported yet'
-    out: Dict[str, Any] = {'mol_type': mol_type}
-    offset = 0
-    coords_l, at_l, am_l = ([], [], [])
-    tgt_l, tmask_l, sp_l, ch_l, b_l, ei_l, et_l = ([], [], [], [], [], [], [])
-    qhat_l = []
-    have_qhat = all(('qhat' in s for s in samples))
-    for g, s in enumerate(samples):
-        n = s['coords'].size(0)
-        coords_l.append(s['coords'])
-        at_l.append(s['atom_types'])
-        am_l.append(s['atom_mask'])
-        tgt_l.append(s['target'])
-        tmask_l.append(s['target_mask'])
-        sp_l.append(s['seq_pos'])
-        ch_l.append(s['chain_id'])
-        b_l.append(torch.full((n,), g, dtype=torch.long))
-        ei_l.append(s['edge_index'] + offset)
-        et_l.append(s.get('edge_type', torch.full((s['edge_index'].size(1),), EDGE_TYPE_KNN, dtype=torch.long)))
-        if have_qhat:
-            qhat_l.append(s['qhat'])
-        offset += n
-    out['coords'] = torch.cat(coords_l, dim=0)
-    out['atom_types'] = torch.cat(at_l, dim=0)
-    out['atom_mask'] = torch.cat(am_l, dim=0)
-    out['target'] = torch.cat(tgt_l, dim=0)
-    out['target_mask'] = torch.cat(tmask_l, dim=0)
-    out['seq_pos'] = torch.cat(sp_l, dim=0)
-    out['chain_id'] = torch.cat(ch_l, dim=0)
-    out['batch'] = torch.cat(b_l, dim=0)
-    out['edge_index'] = torch.cat(ei_l, dim=1)
-    out['edge_type'] = torch.cat(et_l, dim=0)
-    if have_qhat:
-        out['qhat'] = torch.cat(qhat_l, dim=0)
-    return out
+def collate_graphs(graphs):
+    if not graphs:
+        raise ValueError('Cannot batch an empty graph list')
+    result, offset, edges = {}, 0, []
+    for key in ['coords', 'atom_types', 'atom_mask', 'seq_pos', 'chain_id']:
+        result[key] = torch.cat([g[key] for g in graphs])
+    for g in graphs:
+        edges.append(g['edge_index'] + offset); offset += len(g['coords'])
+    result['edge_index'] = torch.cat(edges, 1)
+    result['edge_type'] = torch.cat([g['edge_type'] for g in graphs])
+    result['batch'] = torch.cat([torch.full((len(g['coords']),), i, dtype=torch.long) for i, g in enumerate(graphs)])
+    for key in ['target', 'target_mask']:
+        if all(key in g for g in graphs):
+            result[key] = torch.cat([g[key] for g in graphs])
+    return result
